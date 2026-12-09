@@ -20,6 +20,7 @@ Download **MotionOverlay.exe** from the repository's Releases page (the newest "
 - **Find small people** zooms in on parts of the screen in turn, so it finds people who are small on screen. Expect it to run slower.
 - **Look:** turn the boxes off or on, and show a marker above each person's head. The marker is the built-in arrow or any picture you choose; a solid background like a JPG's is made see-through. It stays a fixed size, at full strength for people moving and faded for people standing still. While it runs, the **Boxes** and **Marker** buttons switch them on and off.
 - The person detector runs on your graphics card when it can (any DirectX 12 card: NVIDIA, AMD or Intel), otherwise on the CPU. The status line says which. It runs alongside the drawing, so boxes keep moving smoothly between checks.
+- Under **Options**, *Up to … frames per second* sets how many frames a second it checks (12, 20, 30 or 60; 30 by default). Higher is smoother but uses more CPU. While it runs, the window shows how many milliseconds each frame takes to capture, track and draw, and how long each detector check takes.
 - The first launch takes a few seconds while it unpacks itself.
 - Windows may say "Windows protected your PC", because the app isn't signed by a known publisher. Click **More info → Run anyway**.
 - Problems are logged to `%LOCALAPPDATA%\MotionOverlay\log.txt`.
@@ -120,6 +121,7 @@ The built-in AI (YOLO) learned from real photos. It works on realistic games but
 | `--no-boxes` | Don't draw boxes around people (with `--marker`, shows just the markers) |
 | `--small-people` | Also check the picture in zoomed-in tiles: finds small people, but slower |
 | `--keep 2` | Seconds a box keeps following someone after the detector last saw them |
+| `--fps 30` | Most frames per second to check (higher is smoother, uses more CPU) |
 | `--detector onnx` | YOLO through ONNX Runtime, on the graphics card if possible (what the Windows app uses) |
 | `--detector opencv` | YOLO through OpenCV's DNN module (CPU) |
 | `--detector hog` | OpenCV's older built-in detector (less accurate) |
@@ -145,7 +147,7 @@ The overlay handles motion, crops, moving vs. still, drawing and alerts around w
 
 ## How normal mode works
 
-1. Grabs the screen about 12 times a second and compares each frame with a running average of recent frames. A big sudden change, like switching windows or scrolling, is treated as a new scene rather than motion.
+1. Grabs the screen up to 30 times a second (`--fps`) and compares each frame with a running average of recent frames. A big sudden change, like switching windows or scrolling, is treated as a new scene rather than motion.
 2. Keeps each box on its person between checks by following the picture inside it from frame to frame (optical flow), for up to `--keep` seconds after the detector last saw them.
 3. Runs the person detector only while something is moving, about 5 times a second at most. It checks the whole picture and close-ups around each motion area, so small people in a camera tile are still found.
 4. A person box that overlaps motion counts as a moving person and triggers the alert.
@@ -159,7 +161,7 @@ The overlay handles motion, crops, moving vs. still, drawing and alerts around w
 
 ## If something's off
 
-- **Slow, or boxes trail behind people:** use `--device 0` if you have an NVIDIA GPU, watch a smaller `--region`, or add `--no-crops`. The status bar shows frames per second. Game mode works best at 10 or more.
+- **Slow, or boxes trail behind people:** use `--device 0` if you have an NVIDIA GPU, watch a smaller `--region`, or add `--no-crops`. The status bar shows frames per second. Game mode works best at 10 or more. If the CPU is busy, a lower `--fps` leaves more for the game.
 - **Too many yellow boxes** (clocks, blinking cursors, video noise): raise `--sensitivity` to 40 or `--min-area` to 0.002, or use `--hide-motion`.
 - **People missed:** lower `--conf` to 0.3, or try `--model yolo11s.pt` or `--imgsz 960`.
 - **Boxes in the wrong place with several monitors:** pass `--monitor` explicitly. Mixed display scaling across monitors is the usual cause.
