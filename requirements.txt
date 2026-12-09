@@ -1,0 +1,7 @@
+numpy
+opencv-python
+mss
+PySide6
+# Optional: YOLO through PyTorch (faster with an NVIDIA GPU). Without it the
+# program runs the same YOLO model through OpenCV (models/yolo11n.onnx).
+ultralytics

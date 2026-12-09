@@ -1,0 +1,1567 @@
+#!/usr/bin/env python3
+"""
+motion_overlay.py - watch your screen for motion and people, and draw what it
+finds on a transparent, click-through layer on top of your monitor.
+
+    yellow box ...... something moved
+    red box ......... a person who is moving   (this is the alert)
+    cyan dashed ..... a person standing still  (turn on with --show-still)
+
+How it works: every frame it grabs the screen and compares it with the recent
+past to find motion. Only when something moves does it run the person
+detector - on the whole picture and on close-up crops around the motion, so
+small people in a camera grid still get found. A person box that overlaps
+motion is a "moving person".
+
+Quick start
+    pip install -r requirements.txt
+    python motion_overlay.py                  # settings window, then Start
+    python motion_overlay.py --select-region  # drag a box around what to watch
+    python motion_overlay.py --help           # every option
+
+Quit from the tray icon (right-click > Quit) or press Ctrl+C in the terminal.
+
+Using your own person detector
+    python motion_overlay.py --detector my_detector.py
+The file needs either a function  detect(frame)  or a class  PersonDetector
+with a  .detect(frame)  method. `frame` is a BGR numpy image (OpenCV order);
+return a list of (x1, y1, x2, y2) or (x1, y1, x2, y2, confidence) in that
+image's pixels. See README.md for an example.
+"""
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import math
+import os
+import signal
+import sys
+import time
+import traceback
+from collections import deque
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+# The full opencv-python build points Qt at its own (Qt5) plugins on Linux,
+# which stops PySide6 from starting. Undo that before Qt loads.
+for _var in ("QT_QPA_PLATFORM_PLUGIN_PATH", "QT_QPA_FONTDIR"):
+    if "cv2" in os.environ.get(_var, ""):
+        os.environ.pop(_var, None)
+
+import mss  # noqa: E402
+from PySide6.QtCore import QEventLoop, QObject, QRectF, QSettings, QThread, QTimer, Qt, Signal, Slot  # noqa: E402
+from PySide6.QtGui import QAction, QColor, QFont, QGuiApplication, QIcon, QImage, QPainter, QPen, QPixmap  # noqa: E402
+from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog,  # noqa: E402
+                               QDialogButtonBox, QGroupBox, QLabel, QMenu, QMessageBox, QRadioButton,
+                               QSystemTrayIcon, QVBoxLayout, QWidget)
+
+
+# --------------------------------------------------------------------------
+# Look
+# --------------------------------------------------------------------------
+# Sizes are in pixels on a 1080p monitor and scale with the monitor height.
+STYLE = {
+    "motion": {"rgba": (255, 200, 0, 230), "width": 2, "dash": False, "text": (0, 0, 0)},
+    "moving": {"rgba": (255, 55, 55, 255), "width": 3, "dash": False, "text": (255, 255, 255)},
+    "still": {"rgba": (0, 200, 255, 230), "width": 2, "dash": True, "text": (0, 0, 0)},
+}
+LABEL_PX = 15      # label text size
+HUD_PX = 16        # status bar text size
+CHAR_W = 0.64      # generous average character width, as a share of text size
+ALERT_SECONDS = 1.5
+
+
+# --------------------------------------------------------------------------
+# Small geometry helpers. Boxes are (x1, y1, x2, y2[, conf]).
+# --------------------------------------------------------------------------
+def area(b):
+    return max(0, b[2] - b[0]) * max(0, b[3] - b[1])
+
+
+def intersection(a, b):
+    w = min(a[2], b[2]) - max(a[0], b[0])
+    h = min(a[3], b[3]) - max(a[1], b[1])
+    return w * h if w > 0 and h > 0 else 0
+
+
+def iou(a, b):
+    i = intersection(a, b)
+    u = area(a) + area(b) - i
+    return i / u if u else 0.0
+
+
+def nms(dets, iou_thr=0.5, contain_thr=0.85):
+    """Drop duplicate boxes, keeping the most confident one."""
+    keep = []
+    for d in sorted(dets, key=lambda d: d[4], reverse=True):
+        dup = False
+        for k in keep:
+            small = min(area(d), area(k)) or 1
+            if iou(d, k) >= iou_thr or intersection(d, k) / small >= contain_thr:
+                dup = True
+                break
+        if not dup:
+            keep.append(d)
+    return keep
+
+
+def merge_rects(rects, gap):
+    """Join rectangles that touch or sit within `gap` pixels of each other."""
+    rects = [list(r) for r in rects]
+    changed = True
+    while changed:
+        changed = False
+        out = []
+        while rects:
+            a = rects.pop()
+            i = 0
+            while i < len(rects):
+                b = rects[i]
+                if a[0] - gap <= b[2] and b[0] - gap <= a[2] and a[1] - gap <= b[3] and b[1] - gap <= a[3]:
+                    a = [min(a[0], b[0]), min(a[1], b[1]), max(a[2], b[2]), max(a[3], b[3])]
+                    rects.pop(i)
+                    changed = True
+                else:
+                    i += 1
+            out.append(a)
+        rects = out
+    return [tuple(r) for r in rects]
+
+
+def label_size(text, px, u):
+    """Rough size of a text label, used both to draw it and to mask it out."""
+    font = px * u
+    pad = 4 * u
+    return len(text) * CHAR_W * font + 2 * pad, font * 1.35 + 2 * pad
+
+
+def shapes_mask(ignore, s, sw, sh):
+    """Mask (at scale s) covering what the overlay itself drew, so its own
+    boxes are never mistaken for motion: ("outline", x1, y1, x2, y2, width)
+    or ("fill", x1, y1, x2, y2) in full-size pixels."""
+    mask = np.zeros((sh, sw), np.uint8)
+    for shp in ignore:
+        kind, x1, y1, x2, y2 = shp[:5]
+        p1, p2 = (int(x1 * s), int(y1 * s)), (int(x2 * s), int(y2 * s))
+        if kind == "outline":
+            cv2.rectangle(mask, p1, p2, 255, int(shp[5] * s) + 5)
+        else:
+            cv2.rectangle(mask, (p1[0] - 2, p1[1] - 2), (p2[0] + 2, p2[1] + 2), 255, -1)
+    return mask
+
+
+# --------------------------------------------------------------------------
+# Motion
+# --------------------------------------------------------------------------
+class MotionDetector:
+    """Finds areas that changed compared with a running average of recent frames.
+
+    threshold   how much a pixel must change (0-255) to count; lower = more sensitive
+    min_area    smallest motion blob to report, as a share of the watched area
+    scene_cut   if more than this share changes at once (you switched windows,
+                scrolled, etc.) the frame is treated as a new scene, not motion
+    """
+
+    def __init__(self, threshold=25, min_area=0.0005, work_width=640, alpha=0.35, scene_cut=0.45):
+        self.threshold = threshold
+        self.min_area = min_area
+        self.work_width = work_width
+        self.alpha = alpha
+        self.scene_cut = scene_cut
+        self.kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+        self.bg = None
+
+    def reset(self):
+        self.bg = None
+
+    def update(self, frame, ignore=()):
+        """Return (motion_rects, changed_share, scene_cut).
+
+        `ignore` lists what the overlay itself has drawn, so its own boxes are
+        never mistaken for motion: ("outline", x1, y1, x2, y2, line_width) or
+        ("fill", x1, y1, x2, y2), in frame pixels.
+        """
+        h, w = frame.shape[:2]
+        s = min(1.0, self.work_width / float(w))
+        sw, sh = max(1, int(round(w * s))), max(1, int(round(h * s)))
+        small = cv2.resize(frame, (sw, sh), interpolation=cv2.INTER_AREA) if s < 1 else frame
+        gray = cv2.GaussianBlur(cv2.cvtColor(small, cv2.COLOR_BGR2GRAY), (5, 5), 0)
+
+        mask = shapes_mask(ignore, s, sw, sh)
+
+        if self.bg is None or self.bg.shape != gray.shape:
+            self.bg = gray.astype(np.float32)
+            return [], 0.0, False
+
+        diff = cv2.absdiff(gray, cv2.convertScaleAbs(self.bg))
+        cv2.accumulateWeighted(gray, self.bg, self.alpha)
+        masked = mask > 0
+        if masked.any():
+            # Under the overlay's own drawings the real picture is hidden, so
+            # take whatever is there right now. Masks outlive the drawings by a
+            # few frames, so nothing stale is left behind to look like motion.
+            self.bg[masked] = gray[masked]
+        _, th = cv2.threshold(diff, self.threshold, 255, cv2.THRESH_BINARY)
+        th[masked] = 0
+
+        share = cv2.countNonZero(th) / float(th.size)
+        if share > self.scene_cut:
+            self.bg = gray.astype(np.float32)
+            return [], share, True
+
+        th = cv2.dilate(th, self.kernel, iterations=2)
+        contours, _ = cv2.findContours(th, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        min_px = self.min_area * sw * sh
+        rects = []
+        for c in contours:
+            if cv2.contourArea(c) >= min_px:
+                x, y, bw, bh = cv2.boundingRect(c)
+                rects.append((x, y, x + bw, y + bh))
+        rects = merge_rects(rects, gap=max(2, int(0.015 * sw)))
+        inv = 1.0 / s
+        out = [(int(x1 * inv), int(y1 * inv), min(w, math.ceil(x2 * inv)), min(h, math.ceil(y2 * inv)))
+               for x1, y1, x2, y2 in rects]
+        return out, share, False
+
+
+# --------------------------------------------------------------------------
+# Person detectors. Each has .name and .detect(bgr_image) -> [(x1,y1,x2,y2,conf)]
+# --------------------------------------------------------------------------
+class YoloPersonDetector:
+    def __init__(self, model="yolo11n.pt", conf=0.4, imgsz=640, device=None, person_class=0):
+        from ultralytics import YOLO  # imported here so the HOG fallback works without it
+        self.model = YOLO(model)
+        self.conf, self.imgsz, self.device, self.cls = conf, imgsz, device, person_class
+        self.name = f"YOLO {Path(model).stem}"
+
+    def detect(self, frame):
+        return self.detect_many([frame])[0]
+
+    def detect_many(self, frames):
+        """One batched call for the full picture plus its close-up crops."""
+        kw = {"classes": [self.cls], "conf": self.conf, "imgsz": self.imgsz, "verbose": False}
+        if self.device:
+            kw["device"] = self.device
+        out = []
+        for r in self.model.predict(list(frames), **kw):
+            if r.boxes is None or len(r.boxes) == 0:
+                out.append([])
+                continue
+            xyxy = r.boxes.xyxy.cpu().numpy()
+            conf = r.boxes.conf.cpu().numpy()
+            out.append([(*map(float, b), float(c)) for b, c in zip(xyxy, conf)])
+        return out
+
+
+class HogPersonDetector:
+    """OpenCV's built-in pedestrian detector: no download, no PyTorch, but it
+    only finds fairly upright, full-body people and misses more than YOLO."""
+    name = "OpenCV HOG"
+
+    def __init__(self, conf=0.4):
+        self.hog = cv2.HOGDescriptor()
+        self.hog.setSVMDetector(cv2.HOGDescriptor_getDefaultPeopleDetector())
+        self.conf = conf
+
+    def detect(self, frame):
+        h, w = frame.shape[:2]
+        s = min(1.0, 900.0 / max(w, h))
+        img = cv2.resize(frame, None, fx=s, fy=s, interpolation=cv2.INTER_AREA) if s < 1 else frame
+        rects, weights = self.hog.detectMultiScale(img, winStride=(8, 8), padding=(8, 8), scale=1.05)
+        out = []
+        for (x, y, rw, rh), wt in zip(rects, np.ravel(weights)):
+            conf = min(1.0, float(wt) / 1.5)
+            if conf >= self.conf:
+                # HOG boxes include a margin around the body; trim it.
+                px, py = 0.2 * rw, 0.12 * rh
+                out.append(((x + px) / s, (y + py) / s, (x + rw - px) / s, (y + rh - py) / s, conf))
+        return out
+
+
+class CustomDetector:
+    """Wraps a detect() function from your own file and tidies its output."""
+
+    def __init__(self, fn, name):
+        self.fn, self.name = fn, name
+
+    def detect(self, frame):
+        out = []
+        for d in self.fn(frame) or []:
+            if isinstance(d, dict):
+                box = d.get("box") or d.get("bbox") or [d.get(k) for k in ("x1", "y1", "x2", "y2")]
+                conf = d.get("conf", d.get("score", d.get("confidence", 1.0)))
+                d = list(box) + [conf]
+            d = [float(v) for v in np.ravel(np.asarray(d, dtype=float))]
+            if len(d) >= 4:
+                out.append((d[0], d[1], d[2], d[3], d[4] if len(d) > 4 else 1.0))
+        return out
+
+
+def load_custom_detector(path):
+    path = Path(path).expanduser().resolve()
+    if not path.exists():
+        raise SystemExit(f"Detector file not found: {path}")
+    sys.path.insert(0, str(path.parent))
+    spec = importlib.util.spec_from_file_location("user_person_detector", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    if hasattr(mod, "PersonDetector"):
+        return CustomDetector(mod.PersonDetector().detect, path.stem)
+    if hasattr(mod, "detect"):
+        return CustomDetector(mod.detect, path.stem)
+    raise SystemExit(f"{path.name} needs a detect(frame) function or a PersonDetector class.")
+
+
+def resource(*parts):
+    """A file shipped with the program (inside the .exe when it's packaged)."""
+    base = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+    return base.joinpath(*parts)
+
+
+class OnnxPersonDetector:
+    """The same YOLO model run by OpenCV's own DNN module - no PyTorch needed.
+    This is what the packaged app (and the phone app) use."""
+
+    def __init__(self, path, conf=0.4, size=640):
+        self.net = cv2.dnn.readNetFromONNX(str(path))
+        self.conf, self.size = conf, size
+        self.name = "YOLO yolo11n (OpenCV)"
+
+    def detect(self, frame):
+        S = self.size
+        h, w = frame.shape[:2]
+        s = min(S / w, S / h)
+        nw, nh = max(1, int(round(w * s))), max(1, int(round(h * s)))
+        px, py = (S - nw) // 2, (S - nh) // 2
+        canvas = np.full((S, S, 3), 114, np.uint8)
+        # INTER_LINEAR matches how YOLO was trained; INTER_AREA noticeably lowers its confidence
+        canvas[py:py + nh, px:px + nw] = cv2.resize(frame, (nw, nh), interpolation=cv2.INTER_LINEAR)
+        self.net.setInput(cv2.dnn.blobFromImage(canvas, 1 / 255.0, (S, S), swapRB=True))
+        out = self.net.forward()[0]                 # 84 x N: cx, cy, w, h, then 80 class scores
+        keep = np.where(out[4] >= self.conf)[0]     # class 0 = person
+        dets = []
+        for i in keep:
+            cx, cy, bw, bh = out[0:4, i]
+            dets.append(((cx - bw / 2 - px) / s, (cy - bh / 2 - py) / s,
+                         (cx + bw / 2 - px) / s, (cy + bh / 2 - py) / s, float(out[4, i])))
+        return nms(dets, 0.5, 0.9)
+
+
+def build_detector(args):
+    det = args.detector.lower()
+    if det.endswith(".py"):
+        return load_custom_detector(args.detector)
+    if det == "hog":
+        return HogPersonDetector(args.conf)
+    if det in ("yolo", "auto"):
+        try:
+            return YoloPersonDetector(args.model, args.conf, args.imgsz, args.device, args.person_class)
+        except ImportError:
+            if det == "yolo":
+                print("! ultralytics is not installed - using the OpenCV version of YOLO instead.", flush=True)
+    model = resource("models", "yolo11n.onnx")
+    if model.exists():
+        return OnnxPersonDetector(model, args.conf)          # the model file is fixed at 640
+    print("! No YOLO available, so using OpenCV's HOG detector (less accurate).\n"
+          "  For YOLO:  pip install ultralytics", flush=True)
+    return HogPersonDetector(args.conf)
+
+
+# --------------------------------------------------------------------------
+# What the overlay draws
+# --------------------------------------------------------------------------
+@dataclass
+class Box:
+    x1: int
+    y1: int
+    x2: int
+    y2: int
+    kind: str                 # "motion", "moving" or "still"
+    label: str = ""
+    label_rect: tuple | None = None
+
+
+@dataclass
+class Result:
+    frame_w: int
+    frame_h: int
+    region: tuple             # watched area (x1, y1, x2, y2) in monitor pixels
+    show_region: bool = False
+    boxes: list = field(default_factory=list)
+    hud_text: str = ""
+    hud_rect: tuple | None = None
+    hud_dot: tuple | None = None   # RGBA of the status dot
+    alert: bool = False
+
+    @property
+    def u(self):
+        return self.frame_h / 1080.0
+
+    def shapes(self):
+        """Everything this result puts on screen, for the motion detector to ignore."""
+        u, out = self.u, []
+        for b in self.boxes:
+            out.append(("outline", b.x1, b.y1, b.x2, b.y2, STYLE[b.kind]["width"] * u))
+            if b.label_rect:
+                out.append(("fill", *b.label_rect))
+        if self.hud_rect:
+            out.append(("fill", *self.hud_rect))
+        if self.show_region:
+            out.append(("outline", *self.region, 2 * u))
+        if self.alert:
+            x1, y1, x2, y2 = self.region
+            out.append(("outline", x1 + 3 * u, y1 + 3 * u, x2 - 3 * u, y2 - 3 * u, 6 * u))
+        return out
+
+
+def place_label(text, box, frame_w, u):
+    lw, lh = label_size(text, LABEL_PX, u)
+    x1 = min(max(0, box[0]), max(0, frame_w - lw))
+    y1 = box[1] - lh if box[1] - lh >= 0 else box[1]      # above the box, or just inside it
+    return (int(x1), int(y1), int(math.ceil(x1 + lw)), int(math.ceil(y1 + lh)))
+
+
+# --------------------------------------------------------------------------
+# Finding people (shared by both modes)
+# --------------------------------------------------------------------------
+def find_people(detector, roi, motion, crops=True):
+    """Run the detector on the whole picture plus close-ups around motion
+    (which helps with people who are small on screen)."""
+    h, w = roi.shape[:2]
+    images, offsets = [roi], [(0, 0)]
+    if crops and motion:
+        for m in sorted(motion, key=area, reverse=True)[:3]:
+            mw, mh = m[2] - m[0], m[3] - m[1]
+            if mw > 0.4 * w or mh > 0.4 * h:
+                continue
+            side = min(int(max(320, 2.2 * max(mw, mh))), w, h)
+            if side < 64 or side >= 0.8 * min(w, h):
+                continue
+            cx, cy = (m[0] + m[2]) // 2, (m[1] + m[3]) // 2
+            x0 = max(0, min(w - side, cx - side // 2))
+            y0 = max(0, min(h - side, cy - side // 2))
+            images.append(roi[y0:y0 + side, x0:x0 + side])
+            offsets.append((x0, y0))
+    if hasattr(detector, "detect_many"):
+        batches = detector.detect_many(images)
+    else:
+        batches = [detector.detect(im) for im in images]
+    dets = [(d[0] + x0, d[1] + y0, d[2] + x0, d[3] + y0, d[4])
+            for (x0, y0), found in zip(offsets, batches) for d in found]
+    dets = [d for d in dets if d[2] - d[0] >= 6 and d[3] - d[1] >= 6]
+    return [(int(d[0]), int(d[1]), int(math.ceil(d[2])), int(math.ceil(d[3])), float(d[4]))
+            for d in nms(dets)]
+
+
+@dataclass
+class Step:
+    """What one frame produced, in watched-area pixels."""
+    motion: list = field(default_factory=list)        # (x1, y1, x2, y2)
+    people: list = field(default_factory=list)        # ((x1, y1, x2, y2), conf, "moving" | "still")
+    new_moving: int = 0                               # people who just started moving
+    detections: list | None = None                    # raw detections, if the detector ran this frame
+    status: str = ""                                  # extra status-bar text
+
+
+# --------------------------------------------------------------------------
+# Normal mode: the screen itself is still, things on it move
+# --------------------------------------------------------------------------
+class ClassicWatcher:
+    def __init__(self, args, detector):
+        self.args, self.detector = args, detector
+        self.motion = MotionDetector(args.sensitivity, args.min_area)
+        self.show_still = args.show_still
+        self.reset()
+
+    def reset(self):
+        self.motion.reset()
+        self.people = []                 # (x1, y1, x2, y2, conf)
+        self.seen_at = self.last_det = -1e9
+        self.was_moving = False
+
+    def step(self, roi, now, ignore=()):
+        a = self.args
+        motion, _, _ = self.motion.update(roi, ignore)
+        out = Step(motion=motion)
+
+        # Person detection runs only when it can matter.
+        if motion:
+            want = now - self.last_det >= a.detect_every
+        elif self.people:
+            want = now - self.last_det >= 1.0
+        else:
+            want = self.show_still and now - self.last_det >= 3.0
+        if want:
+            found = find_people(self.detector, roi, motion, a.crops)
+            out.detections = found
+            self.last_det = now
+            if found:
+                self.people, self.seen_at = found, now
+            elif now - self.seen_at > a.hold:
+                self.people = []
+
+        # Moving = a person box that overlaps motion.
+        n_moving = 0
+        for p in self.people:
+            moving = any(intersection(p, m) / max(1, min(area(p), area(m))) >= 0.3 for m in motion)
+            n_moving += moving
+            out.people.append((p[:4], p[4], "moving" if moving else "still"))
+        out.new_moving = n_moving if n_moving and not self.was_moving else 0
+        self.was_moving = n_moving > 0
+        return out
+
+
+# --------------------------------------------------------------------------
+# Game mode: the camera moves too
+# --------------------------------------------------------------------------
+class CameraMotion:
+    """Works out how the whole picture moved since the last frame (you turning
+    the camera), learns which parts stay put while it does (the game's HUD),
+    and finds the motion that's left once the camera's movement is removed."""
+
+    def __init__(self, threshold=30, min_area=0.0008, work_width=640):
+        self.threshold, self.min_area, self.work_width = threshold, min_area, work_width
+        self.k3 = np.ones((3, 3), np.uint8)
+        self.blob = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+        self.reset()
+
+    def reset(self):
+        self.prev = None
+        self.hud = None          # 0..1 per pixel: how sure we are it's HUD
+        self.hud_mask = None
+        self.s = 1.0
+        self.last = None         # (previous gray, current gray, homography, scale)
+
+    def hud_share(self, box):
+        """Share of a box (full-size pixels) that's on the game's HUD."""
+        if self.hud_mask is None:
+            return 0.0
+        s = self.s
+        x1, y1 = max(0, int(box[0] * s)), max(0, int(box[1] * s))
+        x2, y2 = int(math.ceil(box[2] * s)), int(math.ceil(box[3] * s))
+        cut = self.hud_mask[y1:y2, x1:x2]
+        return float(np.count_nonzero(cut)) / cut.size if cut.size else 0.0
+
+    def local_shift(self, box, others=()):
+        """How the ground around a person's feet moved since the last frame.
+        Someone standing still moves exactly with the ground they stand on, even
+        when nearby things slide past faster than the background (parallax)."""
+        if self.last is None:
+            return None
+        g0, g1, Hs, s = self.last
+        x1, y1, x2, y2 = (v * s for v in box)
+        w, h = x2 - x1, y2 - y1
+        mask = np.zeros_like(g0)
+        # ground beside the feet, at about the same distance from the camera...
+        cv2.rectangle(mask, (int(x1 - 1.0 * w), int(y2 - 0.2 * h)), (int(x1 - 0.3 * w), int(y2 + 0.05 * h)), 255, -1)
+        cv2.rectangle(mask, (int(x2 + 0.3 * w), int(y2 - 0.2 * h)), (int(x2 + 1.0 * w), int(y2 + 0.05 * h)), 255, -1)
+        # ...and just in front of them
+        cv2.rectangle(mask, (int(x1 - 0.3 * w), int(y2 + 0.02 * h)), (int(x2 + 0.3 * w), int(y2 + 0.18 * h)), 255, -1)
+        for o in (box, *others):                                                  # not people
+            cv2.rectangle(mask, (int(o[0] * s) - 2, int(o[1] * s) - 2), (int(o[2] * s) + 2, int(o[3] * s) + 2), 0, -1)
+        mask[self.hud_mask > 0] = 0
+        pts = cv2.goodFeaturesToTrack(g0, maxCorners=40, qualityLevel=0.01, minDistance=3, mask=mask, blockSize=5)
+        if pts is None or len(pts) < 4:
+            return None
+        guess = cv2.perspectiveTransform(pts, Hs).astype(np.float32)
+        lk = {"winSize": (15, 15), "maxLevel": 3}
+        nxt, st, _ = cv2.calcOpticalFlowPyrLK(g0, g1, pts, guess, flags=cv2.OPTFLOW_USE_INITIAL_FLOW, **lk)
+        back, st2, _ = cv2.calcOpticalFlowPyrLK(g1, g0, nxt, None, **lk)
+        ok = (st.ravel() == 1) & (st2.ravel() == 1) & (np.linalg.norm(pts - back, axis=2).ravel() < 1.0)
+        if ok.sum() < 4:
+            return None
+        d = (nxt[ok] - pts[ok]).reshape(-1, 2) / s
+        return float(np.median(d[:, 0])), float(np.median(d[:, 1]))
+
+    def update(self, frame, ignore=()):
+        """Return (H, shift, motion): H maps the last frame's pixels onto this
+        frame's (None if the camera couldn't be followed), shift is how far the
+        picture moved in pixels, motion lists leftover-motion rectangles."""
+        h, w = frame.shape[:2]
+        s = min(1.0, self.work_width / float(w))
+        sw, sh = max(1, int(round(w * s))), max(1, int(round(h * s)))
+        small = cv2.resize(frame, (sw, sh), interpolation=cv2.INTER_AREA) if s < 1 else frame
+        gray = cv2.GaussianBlur(cv2.cvtColor(small, cv2.COLOR_BGR2GRAY), (3, 3), 0)
+        ign = shapes_mask(ignore, s, sw, sh)
+
+        if self.prev is None or self.prev.shape != gray.shape:
+            self.prev, self.s = gray, s
+            self.hud = np.zeros(gray.shape, np.float32)
+            self.hud_mask = np.zeros(gray.shape, np.uint8)
+            return None, 0.0, []
+
+        self.last = None
+        Hs, shift = self._estimate(gray, cv2.bitwise_not(cv2.bitwise_or(ign, self.hud_mask)))
+        motion = []
+        if Hs is not None:
+            if shift > 1.5:
+                self._learn_hud(gray, ign)
+            motion = self._leftover(gray, Hs, ign, s, w, h)
+            self.last = (self.prev, gray, Hs, s)
+        self.prev, self.s = gray, s
+        if Hs is None:
+            return None, 0.0, []
+        S = np.diag([s, s, 1.0])
+        return np.linalg.inv(S) @ Hs @ S, shift / s, motion
+
+    @staticmethod
+    def _sane(H):
+        det = np.linalg.det(H[:2, :2])
+        return 0.7 < det < 1.4 and abs(H[2, 0]) < 3e-3 and abs(H[2, 1]) < 3e-3
+
+    def _estimate(self, gray, feat_mask):
+        # Follow corner points from the last frame to this one (Lucas-Kanade),
+        # keep the ones that track back to where they started, fit a homography.
+        pts = cv2.goodFeaturesToTrack(self.prev, maxCorners=500, qualityLevel=0.01,
+                                      minDistance=10, mask=feat_mask, blockSize=7)
+        if pts is not None and len(pts) >= 15:
+            lk = {"winSize": (21, 21), "maxLevel": 4}
+            nxt, st, _ = cv2.calcOpticalFlowPyrLK(self.prev, gray, pts, None, **lk)
+            back, st2, _ = cv2.calcOpticalFlowPyrLK(gray, self.prev, nxt, None, **lk)
+            ok = (st.ravel() == 1) & (st2.ravel() == 1) & (np.linalg.norm(pts - back, axis=2).ravel() < 1.0)
+            src, dst = pts[ok].reshape(-1, 2), nxt[ok].reshape(-1, 2)
+            if len(src) >= 15:
+                H, inl = cv2.findHomography(src, dst, cv2.RANSAC, 2.0)
+                if H is not None and inl is not None:
+                    inl = inl.ravel().astype(bool)
+                    if inl.sum() >= max(12, 0.3 * len(src)) and self._sane(H):
+                        return H, float(np.median(np.linalg.norm(dst[inl] - src[inl], axis=1)))
+        # Too few points or a very fast flick: try matching the whole picture as a shift.
+        (dx, dy), resp = cv2.phaseCorrelate(np.float32(self.prev), np.float32(gray))
+        if resp > 0.15:
+            return np.array([[1, 0, dx], [0, 1, dy], [0, 0, 1]], np.float64), math.hypot(dx, dy)
+        return None, 0.0
+
+    def _learn_hud(self, gray, ign):
+        # While the view moves, detailed pixels that stay exactly the same are HUD.
+        raw = cv2.absdiff(gray, self.prev)
+        detailed = cv2.morphologyEx(gray, cv2.MORPH_GRADIENT, self.k3) > 30
+        free = ign == 0
+        up = detailed & (raw < 6) & free
+        down = (raw > 20) & free
+        self.hud[up] += 0.1 * (1.0 - self.hud[up])
+        self.hud[down] *= 0.8
+        m = (self.hud > 0.6).astype(np.uint8) * 255
+        self.hud_mask = cv2.dilate(m, np.ones((9, 9), np.uint8))
+
+    def _leftover(self, gray, Hs, ign, s, w, h):
+        sh, sw = gray.shape
+        warped = cv2.warpPerspective(self.prev, Hs, (sw, sh), flags=cv2.INTER_LINEAR, borderValue=0)
+        valid = cv2.warpPerspective(np.full_like(gray, 255), Hs, (sw, sh), flags=cv2.INTER_NEAREST, borderValue=0)
+        valid = cv2.erode(valid, np.ones((7, 7), np.uint8))
+        # Allow a pixel of misalignment: compare with the darkest/brightest neighbour.
+        hi, lo = cv2.dilate(warped, self.k3), cv2.erode(warped, self.k3)
+        diff = cv2.max(cv2.subtract(gray, hi), cv2.subtract(lo, gray))
+        th = np.where(diff > self.threshold, 255, 0).astype(np.uint8)
+        th[(valid == 0) | (self.hud_mask > 0) | (ign > 0)] = 0
+        if cv2.countNonZero(th) > 0.25 * th.size:
+            return []           # a flash, a cut-scene or a jump: not trustworthy
+        th = cv2.morphologyEx(th, cv2.MORPH_OPEN, self.k3)
+        th = cv2.dilate(th, self.blob, iterations=2)
+        contours, _ = cv2.findContours(th, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        min_px = self.min_area * sw * sh
+        rects = [(x, y, x + bw, y + bh) for x, y, bw, bh in
+                 (cv2.boundingRect(c) for c in contours if cv2.contourArea(c) >= min_px)]
+        rects = merge_rects(rects, gap=max(2, int(0.015 * sw)))
+        inv = 1.0 / s
+        return [(int(x1 * inv), int(y1 * inv), min(w, math.ceil(x2 * inv)), min(h, math.ceil(y2 * inv)))
+                for x1, y1, x2, y2 in rects]
+
+
+def warp_box(box, H):
+    pts = np.float32([[box[0], box[1]], [box[2], box[1]], [box[0], box[3]], [box[2], box[3]]]).reshape(-1, 1, 2)
+    q = cv2.perspectiveTransform(pts, H).reshape(-1, 2)
+    return (float(q[:, 0].min()), float(q[:, 1].min()), float(q[:, 0].max()), float(q[:, 1].max()))
+
+
+def center(b):
+    return ((b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0)
+
+
+class Track:
+    _next = 1
+
+    def __init__(self, det, now):
+        self.id = Track._next
+        Track._next += 1
+        self.box = self.pred = tuple(float(v) for v in det[:4])
+        self.conf, self.updates, self.seen = det[4], 0, now
+        self.vx = self.vy = self.vs = 0.0      # movement through the world, body heights per second
+        self.over = self.glitches = 0          # checks in a row above the speed limit / odd-sized boxes
+        self.missed = 0                        # person checks in a row that didn't find it
+        self.cam_sum = self.scr_sum = 0.0      # for spotting things that move with the camera
+        self.moving = self.locked = self.announced = False
+        self.moving_until = -1e9
+
+    def shown(self, now):
+        """Where to draw/match it now: its world-fixed position plus its own movement."""
+        h = self.pred[3] - self.pred[1]
+        dt = now - self.seen
+        dx, dy = self.vx * h * dt, self.vy * h * dt
+        x1, y1, x2, y2 = self.pred
+        return (x1 + dx, y1 + dy, x2 + dx, y2 + dy)
+
+
+class GameWatcher:
+    """Follows the camera, tracks each person, and calls someone 'moving' only
+    when they move through the game world - not when you turn, not when they
+    just fidget in an idle animation, and never your own character."""
+
+    def __init__(self, args, detector):
+        self.args, self.detector = args, detector
+        self.camera = CameraMotion(max(args.sensitivity, 30), max(args.min_area, 0.0008))
+        self.show_still = args.show_still
+        self.reset()
+
+    def reset(self):
+        self.camera.reset()
+        self.tracks = []
+        self.last_det = -1e9
+        self.started = False
+
+    def step(self, roi, now, ignore=()):
+        a = self.args
+        H, shift, motion = self.camera.update(roi, ignore)
+        out = Step(motion=motion)
+        if H is not None:
+            # Where each person would be now if they stood still in the world:
+            # follow the ground at their feet if we can see it, else the whole view.
+            people = [b for t in self.tracks for b in (t.pred, t.shown(now))]
+            biggest = set(map(id, sorted(self.tracks, key=lambda t: t.pred[1] - t.pred[3])[:8]))
+            for t in self.tracks:
+                d = self.camera.local_shift(t.pred, people) if id(t) in biggest else None
+                if d is None:
+                    t.pred = warp_box(t.pred, H)
+                else:
+                    t.pred = (t.pred[0] + d[0], t.pred[1] + d[1], t.pred[2] + d[0], t.pred[3] + d[1])
+            out.status = "camera turning" if shift > 0.004 * roi.shape[1] else "camera steady"
+        elif self.started:
+            self.tracks = []                           # lost the camera (big flick, cut-scene): start fresh
+            out.status = "camera lost"
+        self.started = True
+
+        if now - self.last_det >= a.detect_every:
+            dets = [d for d in find_people(self.detector, roi, motion, a.crops)
+                    if self.camera.hud_share(d) < 0.5]
+            out.detections = dets
+            self._match(dets, now)
+            self.last_det = now
+
+        self.tracks = [t for t in self.tracks if now - t.seen <= max(a.hold, 1.0)]
+        for t in self.tracks:
+            if t.locked or t.missed > 1:
+                continue                               # your own character / HUD portrait, or not seen lately
+            moving = t.moving or now < t.moving_until
+            out.people.append((tuple(int(round(v)) for v in t.shown(now)), t.conf,
+                               "moving" if moving else "still"))
+            if moving and not t.announced:
+                out.new_moving += 1
+            t.announced = moving
+        return out
+
+    def _match(self, dets, now):
+        pairs = []
+        for ti, t in enumerate(self.tracks):
+            shown = t.shown(now)
+            for di, d in enumerate(dets):
+                h = max(1.0, t.pred[3] - t.pred[1])
+                r = (d[3] - d[1]) / h
+                overlap = max(iou(shown, d), iou(t.pred, d), iou(t.box, d))
+                # Fast movers can jump clear of their old box between checks, so
+                # also accept the nearest same-size person within ~0.7 body heights.
+                gap = math.hypot(*(a - b for a, b in zip(center(d), center(shown)))) / h
+                near = 0.5 * max(0.0, 1.0 - gap / 1.2)
+                score = max(overlap, near) * min(r, 1 / r) ** 2                       # similar size
+                if score >= 0.2:
+                    pairs.append((score, ti, di))
+        used_t, used_d = set(), set()
+        for _, ti, di in sorted(pairs, reverse=True):
+            if ti not in used_t and di not in used_d:
+                used_t.add(ti)
+                used_d.add(di)
+                self.tracks[ti].missed = 0
+                self._update(self.tracks[ti], dets[di], now)
+        for ti, t in enumerate(self.tracks):
+            if ti not in used_t:
+                t.missed += 1
+        self.tracks += [Track(d, now) for di, d in enumerate(dets) if di not in used_d]
+
+    def _update(self, t, d, now):
+        dt = max(1e-3, now - t.seen)
+        size = (d[3] - d[1]) / max(1.0, t.pred[3] - t.pred[1])
+        if not 0.8 < size < 1.25 and t.glitches < 2:
+            # The box suddenly grew or shrank (partly hidden, detector hiccup).
+            # Nobody changes size that fast - don't read it as movement.
+            t.glitches += 1
+            t.conf, t.seen = d[4], now
+            return
+        if t.glitches >= 2 and not 0.8 < size < 1.25:
+            t.vx = t.vy = t.vs = 0.0           # it really did change (crouched, stepped out): start over
+            t.over = 0
+        t.glitches = 0
+        h = max(8.0, ((d[3] - d[1]) + (t.pred[3] - t.pred[1])) / 2.0)
+        cd, cp, cb = center(d), center(t.pred), center(t.box)
+        cam_n = math.hypot(cp[0] - cb[0], cp[1] - cb[1]) / h        # the view moved past it
+        scr_n = math.hypot(cd[0] - cb[0], cd[1] - cb[1]) / h        # it moved on screen
+        vx, vy = (cd[0] - cp[0]) / (h * dt), (cd[1] - cp[1]) / (h * dt)
+        vs = max(-1.0, min(1.0, math.log(size) / dt))
+        if cam_n > 0.1 and scr_n < 0.35 * cam_n:
+            vx = vy = vs = 0.0       # it moved *with* the camera (you, or someone you're following)
+        t.updates += 1
+        k = max(1.0 - math.exp(-dt / 0.3), 1.0 / (t.updates + 1))    # quick start, then smooth
+        t.vx += k * (vx - t.vx)
+        t.vy += k * (vy - t.vy)
+        t.vs += k * (vs - t.vs)
+        decay = math.exp(-dt / 4.0)
+        t.cam_sum = t.cam_sum * decay + cam_n
+        t.scr_sum = t.scr_sum * decay + scr_n
+        if t.cam_sum > 1.5 and t.scr_sum < 0.25 * t.cam_sum:
+            t.locked = True
+        elif t.locked and t.scr_sum > 0.6 * t.cam_sum:
+            t.locked = False
+        speed = math.hypot(t.vx, t.vy) + 0.5 * abs(t.vs)
+        need = self.args.move_speed
+        t.over = t.over + 1 if speed > (0.6 * need if t.moving else need) else 0
+        if t.locked:
+            t.moving, t.moving_until = False, -1e9
+        else:
+            t.moving = t.over >= (1 if t.moving else 2)       # two checks in a row to start
+            if t.moving:
+                t.moving_until = now + 0.8                    # don't flicker off when they turn around
+        t.box = t.pred = tuple(float(v) for v in d[:4])
+        t.conf, t.seen = d[4], now
+
+
+# --------------------------------------------------------------------------
+# Worker thread: grab -> watcher -> result
+# --------------------------------------------------------------------------
+def open_screen():
+    """mss 10+ calls it MSS; older versions call it mss."""
+    return mss.MSS() if hasattr(mss, "MSS") else mss.mss()
+
+
+def grab(sct, mon):
+    img = np.asarray(sct.grab(mon))                 # BGRA
+    return np.ascontiguousarray(img[:, :, :3])      # BGR
+
+
+class Worker(QObject):
+    result = Signal(object)
+    alert = Signal(str)
+
+    def __init__(self, args, region=None):
+        super().__init__()
+        self.args = args
+        self.region_req = region
+        self.running = True
+        self.paused = False
+        self.show_motion = (args.show_motion or not args.game) and not args.hide_motion
+        self.show_still = args.show_still
+        self.overlay_captured = True        # set False when the overlay is hidden from capture
+
+    def stop(self):
+        self.running = False
+
+    @Slot()
+    def run(self):
+        try:
+            self._loop()
+        except Exception as e:  # keep the overlay alive and say what went wrong
+            traceback.print_exc()
+            fw, fh = getattr(self, "_size", (1920, 1080))
+            r = Result(fw, fh, (0, 0, fw, fh))
+            self._hud(r, f"Error: {e}  (details in the terminal)", (255, 80, 80, 255))
+            self.result.emit(r)
+        finally:
+            QThread.currentThread().quit()
+
+    # -- helpers ------------------------------------------------------------
+    def _hud(self, res, text, dot):
+        if self.args.no_hud:
+            return
+        u = res.u
+        w, h = label_size(text, HUD_PX, u)
+        w += 22 * u                                   # room for the status dot
+        x, y = 12 * u, 48 * u                         # below the macOS menu bar
+        res.hud_text, res.hud_dot = text, dot
+        res.hud_rect = (int(x), int(y), int(math.ceil(x + w)), int(math.ceil(y + h)))
+
+    def _region(self, fw, fh):
+        if self.region_req:
+            x1, y1, x2, y2 = self.region_req
+            x1, x2 = sorted((max(0, min(fw, x1)), max(0, min(fw, x2))))
+            y1, y2 = sorted((max(0, min(fh, y1)), max(0, min(fh, y2))))
+            if x2 - x1 >= 32 and y2 - y1 >= 32:
+                return (x1, y1, x2, y2)
+            print("! Region is too small or off-screen; watching the whole monitor.", flush=True)
+        return (0, 0, fw, fh)
+
+    def _snapshot(self, roi, step):
+        out = roi.copy()
+        u = max(1.0, roi.shape[0] / 720.0)
+        for m in step.motion:
+            cv2.rectangle(out, m[:2], m[2:4], (0, 200, 255), max(1, int(2 * u)))
+        for box, conf, state in step.people:
+            col = (55, 55, 255) if state == "moving" else (255, 200, 0)
+            cv2.rectangle(out, box[:2], box[2:4], col, max(2, int(3 * u)))
+            cv2.putText(out, f"person {conf:.0%}", (box[0], max(14, box[1] - 6)),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.6 * u, col, max(1, int(2 * u)))
+        folder = Path(self.args.save_dir).expanduser()
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / f"person_{datetime.now():%Y-%m-%d_%H-%M-%S}.jpg"
+        ok, buf = cv2.imencode(".jpg", out, [cv2.IMWRITE_JPEG_QUALITY, 90])
+        if ok:
+            buf.tofile(str(path))
+        return path
+
+    def _collect(self, roi, dets):
+        """Save a clean frame plus the detector's boxes as YOLO labels, ready to
+        be checked in a labelling tool and used to train a game-specific model."""
+        root = Path(self.args.collect).expanduser().resolve()
+        (root / "images").mkdir(parents=True, exist_ok=True)
+        (root / "labels").mkdir(parents=True, exist_ok=True)
+        yaml = root / "data.yaml"
+        if not yaml.exists():
+            yaml.write_text(f"path: {root.as_posix()}\ntrain: images\nval: images\nnames:\n  0: person\n")
+        stem = f"frame_{datetime.now():%Y%m%d_%H%M%S_%f}"
+        ok, buf = cv2.imencode(".jpg", roi, [cv2.IMWRITE_JPEG_QUALITY, 92])
+        if not ok:
+            return
+        buf.tofile(str(root / "images" / f"{stem}.jpg"))
+        h, w = roi.shape[:2]
+        lines = [f"0 {(d[0] + d[2]) / 2 / w:.6f} {(d[1] + d[3]) / 2 / h:.6f} {(d[2] - d[0]) / w:.6f} {(d[3] - d[1]) / h:.6f}"
+                 for d in dets]
+        (root / "labels" / f"{stem}.txt").write_text("\n".join(lines) + ("\n" if lines else ""))
+
+    # -- main loop ----------------------------------------------------------
+    def _loop(self):
+        a = self.args
+        with open_screen() as sct:
+            mon = sct.monitors[a.monitor]
+            frame = grab(sct, mon)
+            fh, fw = frame.shape[:2]
+            self._size = (fw, fh)
+            region = self._region(fw, fh)
+            full = region == (0, 0, fw, fh)
+
+            r = Result(fw, fh, region, show_region=not full)
+            self._hud(r, "Loading person detector…", (255, 200, 0, 255))
+            self.result.emit(r)
+            detector = build_detector(a)
+            print(f"Person detector: {detector.name}" + ("  (game mode)" if a.game else ""), flush=True)
+
+            watcher = (GameWatcher if a.game else ClassicWatcher)(a, detector)
+            last_event = last_collect = -1e9
+            alert_until = 0.0
+            warned_collect = False
+            drawn = deque(maxlen=12)         # (time, shapes) of recent results
+            fps, t_prev = 0.0, time.perf_counter()
+            period = 1.0 / max(1.0, a.fps)
+            paused_shown = False
+
+            while self.running:
+                t0 = time.perf_counter()
+                if self.paused:
+                    if not paused_shown:
+                        r = Result(fw, fh, region, show_region=not full)
+                        self._hud(r, "Paused  ·  tray icon > Pause to resume", (160, 160, 160, 255))
+                        self.result.emit(r)
+                        drawn.append((time.monotonic(), r.shapes()))
+                        paused_shown = True
+                    watcher.reset()
+                    time.sleep(0.2)
+                    continue
+                paused_shown = False
+
+                frame = grab(sct, mon)
+                if frame.shape[:2] != (fh, fw):        # resolution changed
+                    fh, fw = frame.shape[:2]
+                    self._size = (fw, fh)
+                    region = self._region(fw, fh)
+                    full = region == (0, 0, fw, fh)
+                    watcher.reset()
+                rx1, ry1, rx2, ry2 = region
+                roi = frame[ry1:ry2, rx1:rx2]
+                now = time.monotonic()
+
+                # Ignore whatever the overlay drew recently (it may show up in the capture).
+                recent = [s for i, (t, shapes) in enumerate(drawn)
+                          if now - t < 0.7 or i >= len(drawn) - 3 for s in shapes]
+                ignore = [(s[0], s[1] - rx1, s[2] - ry1, s[3] - rx1, s[4] - ry1, *s[5:]) for s in recent]
+                watcher.show_still = self.show_still
+                step = watcher.step(roi, now, ignore)
+
+                if a.collect and step.detections is not None and now - last_collect >= a.collect_every:
+                    if self.overlay_captured and recent and not warned_collect:
+                        print("! The overlay shows up in captured frames on this system. For clean training "
+                              "images, hide it while collecting (tray icon > Hide overlay).", flush=True)
+                        warned_collect = True
+                    self._collect(roi, step.detections)
+                    last_collect = now
+
+                n_moving = sum(1 for _, _, st in step.people if st == "moving")
+                n_still = len(step.people) - n_moving
+                if step.new_moving and now - last_event >= a.cooldown:
+                    last_event, alert_until = now, now + ALERT_SECONDS
+                    msg = f"[{datetime.now():%H:%M:%S}] Person moving" + (f" ({n_moving})" if n_moving > 1 else "")
+                    if a.save_dir:
+                        msg += f" - saved {self._snapshot(roi, step).name}"
+                    print(msg, flush=True)
+                    self.alert.emit(msg)
+
+                # Build what the overlay should draw, in monitor pixels.
+                r = Result(fw, fh, region, show_region=not full, alert=now < alert_until)
+                u = r.u
+                for box, conf, state in step.people:
+                    if state == "still" and not self.show_still:
+                        continue
+                    b = (box[0] + rx1, box[1] + ry1, box[2] + rx1, box[3] + ry1)
+                    text = f"person {conf:.0%}" + ("" if state == "moving" else " · still")
+                    r.boxes.append(Box(*b, state, text, place_label(text, b, fw, u)))
+                if self.show_motion:
+                    for m in step.motion:
+                        if any(intersection(m, box) / max(1, area(m)) >= 0.7 for box, _, _ in step.people):
+                            continue                  # already explained by a person box
+                        r.boxes.append(Box(m[0] + rx1, m[1] + ry1, m[2] + rx1, m[3] + ry1, "motion"))
+
+                t1 = time.perf_counter()
+                fps = 1.0 / max(1e-3, t1 - t_prev) if fps == 0 else 0.85 * fps + 0.15 / max(1e-3, t1 - t_prev)
+                t_prev = t1
+                parts = ["GAME" if a.game else None, step.status or None,
+                         "MOTION" if step.motion and not a.game else ("quiet" if not a.game else None),
+                         f"moving people: {n_moving}"]
+                if self.show_still:
+                    parts.append(f"still: {n_still}")
+                parts += [f"{fps:.0f} fps", detector.name]
+                dot = (STYLE["moving"]["rgba"] if n_moving else
+                       STYLE["motion"]["rgba"] if step.motion and not a.game else (90, 200, 90, 255))
+                self._hud(r, "   ·   ".join(p for p in parts if p), dot)
+
+                self.result.emit(r)
+                drawn.append((now, r.shapes()))
+                time.sleep(max(0.0, period - (time.perf_counter() - t0)))
+
+
+# --------------------------------------------------------------------------
+# The overlay window
+# --------------------------------------------------------------------------
+def rgba(c):
+    return QColor(c[0], c[1], c[2], c[3] if len(c) > 3 else 255)
+
+
+class Overlay(QWidget):
+    def __init__(self, screen):
+        flags = (Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.Tool
+                 | Qt.WindowType.WindowTransparentForInput | Qt.WindowType.WindowDoesNotAcceptFocus)
+        super().__init__(None, flags)
+        for attr in ("WA_TranslucentBackground", "WA_TransparentForMouseEvents",
+                     "WA_ShowWithoutActivating", "WA_MacAlwaysShowToolWindow"):
+            if hasattr(Qt.WidgetAttribute, attr):
+                self.setAttribute(getattr(Qt.WidgetAttribute, attr))
+        self.setGeometry(screen.geometry())
+        self.res = None
+
+    @Slot(object)
+    def show_result(self, res):
+        self.res = res
+        self.update()
+
+    def paintEvent(self, _event):
+        r = self.res
+        if r is None:
+            return
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.scale(self.width() / r.frame_w, self.height() / r.frame_h)   # draw in monitor pixels
+        u = r.u
+        x1, y1, x2, y2 = r.region
+
+        if r.show_region:
+            pen = QPen(QColor(255, 255, 255, 110), 2 * u, Qt.PenStyle.DashLine)
+            p.setPen(pen)
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawRect(QRectF(x1, y1, x2 - x1, y2 - y1))
+        if r.alert:
+            p.setPen(QPen(rgba(STYLE["moving"]["rgba"]), 6 * u))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawRect(QRectF(x1 + 3 * u, y1 + 3 * u, x2 - x1 - 6 * u, y2 - y1 - 6 * u))
+
+        label_font = QFont()
+        label_font.setPixelSize(max(8, round(LABEL_PX * u)))
+        label_font.setBold(True)
+        for b in r.boxes:
+            st = STYLE[b.kind]
+            pen = QPen(rgba(st["rgba"]), st["width"] * u)
+            if st["dash"]:
+                pen.setStyle(Qt.PenStyle.DashLine)
+            p.setPen(pen)
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawRect(QRectF(b.x1, b.y1, b.x2 - b.x1, b.y2 - b.y1))
+            if b.label and b.label_rect:
+                lx1, ly1, lx2, ly2 = b.label_rect
+                rect = QRectF(lx1, ly1, lx2 - lx1, ly2 - ly1)
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(rgba(st["rgba"]))
+                p.drawRoundedRect(rect, 3 * u, 3 * u)
+                p.setPen(rgba(st["text"]))
+                p.setFont(label_font)
+                p.drawText(rect.adjusted(4 * u, 0, -2 * u, 0),
+                           Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, b.label)
+
+        if r.hud_rect:
+            hx1, hy1, hx2, hy2 = r.hud_rect
+            rect = QRectF(hx1, hy1, hx2 - hx1, hy2 - hy1)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(15, 15, 18, 185))
+            p.drawRoundedRect(rect, rect.height() / 2, rect.height() / 2)
+            d = 9 * u
+            p.setBrush(rgba(r.hud_dot or (200, 200, 200, 255)))
+            p.drawEllipse(QRectF(hx1 + 10 * u, hy1 + (rect.height() - d) / 2, d, d))
+            f = QFont()
+            f.setPixelSize(max(8, round(HUD_PX * u)))
+            p.setFont(f)
+            p.setPen(QColor(240, 240, 240))
+            p.drawText(rect.adjusted(26 * u, 0, -6 * u, 0),
+                       Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, r.hud_text)
+        p.end()
+
+
+def exclude_from_capture(widget):
+    """Windows 10 (2004+) / 11: keep the overlay out of screenshots, including
+    our own, so its boxes can never look like motion. Elsewhere the motion
+    detector masks out what the overlay drew instead."""
+    if sys.platform != "win32":
+        return False
+    try:
+        import ctypes
+        WDA_EXCLUDEFROMCAPTURE = 0x11
+        return bool(ctypes.windll.user32.SetWindowDisplayAffinity(ctypes.c_void_p(int(widget.winId())),
+                                                                   WDA_EXCLUDEFROMCAPTURE))
+    except Exception:
+        return False
+
+
+# --------------------------------------------------------------------------
+# Drag-a-box region picker
+# --------------------------------------------------------------------------
+class RegionSelector(QWidget):
+    def __init__(self, screen, shot_bgr):
+        super().__init__(None, Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint)
+        self.setGeometry(screen.geometry())
+        self.setCursor(Qt.CursorShape.CrossCursor)
+        rgb = cv2.cvtColor(shot_bgr, cv2.COLOR_BGR2RGB)
+        self.fh, self.fw = rgb.shape[:2]
+        self.img = QImage(rgb.data, self.fw, self.fh, 3 * self.fw, QImage.Format.Format_RGB888).copy()
+        self.start = self.end = None
+        self.picked = None
+        self.loop = QEventLoop()
+
+    def pick(self):
+        self.show()
+        self.raise_()
+        self.activateWindow()
+        self.loop.exec()
+        self.close()
+        return self.picked
+
+    def _sel(self):
+        if not (self.start and self.end):
+            return None
+        x1, x2 = sorted((self.start.x(), self.end.x()))
+        y1, y2 = sorted((self.start.y(), self.end.y()))
+        return QRectF(x1, y1, x2 - x1, y2 - y1)
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.drawImage(self.rect(), self.img)
+        p.fillRect(self.rect(), QColor(0, 0, 0, 120))
+        sel = self._sel()
+        if sel:
+            sx, sy = self.fw / self.width(), self.fh / self.height()
+            src = QRectF(sel.x() * sx, sel.y() * sy, sel.width() * sx, sel.height() * sy)
+            p.drawImage(sel, self.img, src)
+            p.setPen(QPen(QColor(255, 255, 255), 2))
+            p.drawRect(sel)
+        f = QFont()
+        f.setPixelSize(20)
+        p.setFont(f)
+        p.setPen(QColor(255, 255, 255))
+        p.drawText(self.rect().adjusted(0, 60, 0, 0), Qt.AlignmentFlag.AlignHCenter,
+                   "Drag a box around the area to watch  ·  Esc = whole screen")
+        p.end()
+
+    def mousePressEvent(self, e):
+        self.start = self.end = e.position().toPoint()
+        self.update()
+
+    def mouseMoveEvent(self, e):
+        self.end = e.position().toPoint()
+        self.update()
+
+    def mouseReleaseEvent(self, e):
+        self.end = e.position().toPoint()
+        sel = self._sel()
+        if sel and sel.width() > 10 and sel.height() > 10:
+            sx, sy = self.fw / self.width(), self.fh / self.height()
+            self.picked = (int(sel.left() * sx), int(sel.top() * sy),
+                           int(sel.right() * sx), int(sel.bottom() * sy))
+            self.loop.quit()
+
+    def keyPressEvent(self, e):
+        if e.key() == Qt.Key.Key_Escape:
+            self.picked = None
+            self.loop.quit()
+
+
+
+# --------------------------------------------------------------------------
+# Settings window (shown when started without options, e.g. double-clicked)
+# --------------------------------------------------------------------------
+class Launcher(QDialog):
+    def __init__(self, monitors):
+        super().__init__()
+        self.setWindowTitle("Motion Overlay")
+        self.setMinimumWidth(460)
+        self.store = QSettings("MotionOverlay", "MotionOverlay")
+        lay = QVBoxLayout(self)
+
+        intro = QLabel("Draws boxes over your screen. <b style='color:#e33'>Red</b>: a person moving. "
+                       "<b style='color:#c90'>Yellow</b>: other motion. <b style='color:#09c'>Cyan dashed</b>: "
+                       "a person standing still.")
+        intro.setWordWrap(True)
+        lay.addWidget(intro)
+
+        self.monitor = QComboBox()
+        for i, m in enumerate(monitors[1:], start=1):
+            self.monitor.addItem(f"Monitor {i}  ({m['width']}×{m['height']})" + ("  - main" if i == 1 else ""), i)
+        self.monitor.setCurrentIndex(max(0, min(len(monitors) - 2, int(self.store.value("monitor", 1)) - 1)))
+        lay.addWidget(self._group("Watch", [self.monitor]))
+
+        self.normal = QRadioButton("Normal - the picture itself stays still (camera feeds, videos)")
+        self.game = QRadioButton("Game mode - the camera moves (games)")
+        (self.game if self._b("game", False) else self.normal).setChecked(True)
+        self.whole = QRadioButton("The whole monitor")
+        self.pick = QRadioButton("An area I pick after pressing Start")
+        (self.pick if self._b("pick", False) else self.whole).setChecked(True)
+        for pair in ((self.normal, self.game), (self.whole, self.pick)):
+            grp = QButtonGroup(self)
+            for b in pair:
+                grp.addButton(b)
+        lay.addWidget(self._group("Mode", [self.normal, self.game]))
+        lay.addWidget(self._group("Area", [self.whole, self.pick]))
+
+        self.still = QCheckBox("Also box people standing still")
+        self.motion = QCheckBox("Show plain motion boxes (normal mode)")
+        self.beep = QCheckBox("Beep when someone starts moving")
+        self.notify = QCheckBox("Desktop notification when someone starts moving")
+        self.snap = QCheckBox(f"Save a snapshot when someone starts moving (to {snapshot_dir()})")
+        for box, key, default in ((self.still, "still", False), (self.motion, "motion", True), (self.beep, "beep", False),
+                                  (self.notify, "notify", False), (self.snap, "snap", False)):
+            box.setChecked(self._b(key, default))
+        lay.addWidget(self._group("Options", [self.still, self.motion, self.beep, self.notify, self.snap]))
+
+        tip = QLabel("While it runs, use the red icon by the clock (it may be under the ^ arrow) to pause, "
+                     "hide or quit. For games, set the game to borderless windowed.")
+        tip.setWordWrap(True)
+        tip.setStyleSheet("color: gray")
+        lay.addWidget(tip)
+        buttons = QDialogButtonBox()
+        buttons.addButton("Start", QDialogButtonBox.ButtonRole.AcceptRole)
+        buttons.addButton("Quit", QDialogButtonBox.ButtonRole.RejectRole)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        lay.addWidget(buttons)
+
+    def _b(self, key, default):
+        return str(self.store.value(key, default)).lower() in ("true", "1")
+
+    @staticmethod
+    def _group(title, widgets):
+        g = QGroupBox(title)
+        v = QVBoxLayout(g)
+        for w in widgets:
+            v.addWidget(w)
+        return g
+
+    def apply(self, args):
+        args.monitor = int(self.monitor.currentData())
+        args.game = self.game.isChecked()
+        args.select_region = self.pick.isChecked()
+        args.show_still = self.still.isChecked()
+        args.hide_motion = not self.motion.isChecked()
+        args.beep = self.beep.isChecked()
+        args.notify = self.notify.isChecked()
+        args.save_dir = str(snapshot_dir()) if self.snap.isChecked() else None
+        for key, val in (("monitor", args.monitor), ("game", args.game), ("pick", args.select_region),
+                         ("still", args.show_still), ("motion", not args.hide_motion), ("beep", args.beep),
+                         ("notify", args.notify), ("snap", self.snap.isChecked())):
+            self.store.setValue(key, val)
+
+
+def snapshot_dir():
+    return Path.home() / "Pictures" / "MotionOverlay"
+
+
+def app_dir():
+    """Where the packaged app keeps its log."""
+    d = Path(os.environ.get("LOCALAPPDATA") or Path.home() / ".local" / "share") / "MotionOverlay"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def self_test():
+    """Used by the build: check that capture, the overlay window and the detector all work."""
+    app = QApplication(sys.argv[:1])
+    with open_screen() as sct:
+        mon = sct.monitors[1]
+        frame = grab(sct, mon)
+    overlay = Overlay(match_screen(mon))
+    overlay.show()
+    app.processEvents()
+    overlay.close()
+    det = build_detector(parse_args([]))
+    test = np.full((720, 1280, 3), 90, np.uint8)
+    det.detect(test)
+    print(f"SELF-TEST OK: {det.name}, screen {frame.shape[1]}x{frame.shape[0]}", flush=True)
+    return 0
+
+
+# --------------------------------------------------------------------------
+# Wiring
+# --------------------------------------------------------------------------
+def match_screen(mon):
+    """Find the Qt screen that is the same monitor mss is capturing."""
+    best, best_score = QGuiApplication.primaryScreen(), float("inf")
+    for s in QGuiApplication.screens():
+        g, dpr = s.geometry(), s.devicePixelRatio()
+        size_off = abs(g.width() * dpr - mon["width"]) + abs(g.height() * dpr - mon["height"])
+        size_off = min(size_off, abs(g.width() - mon["width"]) + abs(g.height() - mon["height"]))
+        pos_off = min(abs(g.x() - mon["left"]) + abs(g.y() - mon["top"]),
+                      abs(g.x() * dpr - mon["left"]) + abs(g.y() * dpr - mon["top"]))
+        score = (0 if size_off <= 4 else 1e6) + pos_off
+        if score < best_score:
+            best, best_score = s, score
+    return best
+
+
+def make_tray(app, worker, overlay, args):
+    if not QSystemTrayIcon.isSystemTrayAvailable():
+        print("(No system tray here - press Ctrl+C in this terminal to quit.)", flush=True)
+        return None
+    pm = QPixmap(64, 64)
+    pm.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    p.setPen(QPen(QColor(255, 255, 255), 6))
+    p.setBrush(rgba(STYLE["moving"]["rgba"]))
+    p.drawEllipse(6, 6, 52, 52)
+    p.end()
+
+    tray = QSystemTrayIcon(QIcon(pm))
+    tray.setToolTip("Motion + person overlay")
+    menu = QMenu()
+
+    def toggle(text, checked, fn):
+        act = QAction(text, menu)
+        act.setCheckable(True)
+        act.setChecked(checked)
+        act.toggled.connect(fn)
+        menu.addAction(act)
+        return act
+
+    toggle("Pause", False, lambda v: setattr(worker, "paused", v))
+    toggle("Hide overlay", False, lambda v: overlay.setVisible(not v))
+    menu.addSeparator()
+    toggle("Show motion boxes", worker.show_motion, lambda v: setattr(worker, "show_motion", v))
+    toggle("Show people standing still", worker.show_still, lambda v: setattr(worker, "show_still", v))
+    menu.addSeparator()
+    quit_act = QAction("Quit", menu)
+    quit_act.triggered.connect(app.quit)
+    menu.addAction(quit_act)
+    tray.setContextMenu(menu)
+    tray._menu = menu          # keep a reference
+    tray.show()
+    return tray
+
+
+def parse_args(argv=None):
+    ap = argparse.ArgumentParser(
+        description="Overlay your monitor with live motion + person detection.",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter)
+    g = ap.add_argument_group("what to watch")
+    g.add_argument("--monitor", type=int, default=1, help="monitor number (see --list-monitors); 1 = primary")
+    g.add_argument("--list-monitors", action="store_true", help="print the monitors and exit")
+    g.add_argument("--region", help="only watch x,y,width,height (monitor pixels; --select-region prints it)")
+    g.add_argument("--select-region", action="store_true", help="drag a box on screen to pick the area to watch")
+    g.add_argument("--game", action="store_true",
+                   help="game mode: cancel out camera turning, ignore the HUD and your own character, "
+                        "and only flag people moving through the game world")
+
+    g = ap.add_argument_group("person detector")
+    g.add_argument("--detector", default="auto",
+                   help="'auto' (YOLO through PyTorch if installed, else through OpenCV), 'yolo', 'onnx' "
+                        "(YOLO through OpenCV, no PyTorch), 'hog' (built into OpenCV), or path to your own .py")
+    g.add_argument("--model", default="yolo11n.pt", help="YOLO weights (downloaded on first run)")
+    g.add_argument("--person-class", type=int, default=0, help="class id of 'person' in the YOLO model")
+    g.add_argument("--conf", type=float, default=0.40, help="minimum person confidence, 0-1")
+    g.add_argument("--imgsz", type=int, default=640, help="YOLO input size; larger finds smaller people, slower")
+    g.add_argument("--device", default=None, help="YOLO device: cpu, 0 (first NVIDIA GPU), mps (Apple)")
+    g.add_argument("--no-crops", dest="crops", action="store_false",
+                   help="don't re-check close-ups around motion (faster, misses small people)")
+
+    g = ap.add_argument_group("motion")
+    g.add_argument("--sensitivity", type=int, default=25, help="pixel change needed, 0-255; lower = more sensitive")
+    g.add_argument("--min-area", type=float, default=0.0005, help="smallest motion, as a share of the watched area")
+    g.add_argument("--fps", type=float, default=12, help="frames per second to check")
+    g.add_argument("--detect-every", type=float, default=0.2,
+                   help="seconds between person checks (normal mode: only while there's motion)")
+    g.add_argument("--hold", type=float, default=0.6, help="seconds to keep a person box after a missed detection")
+    g.add_argument("--move-speed", type=float, default=0.4,
+                   help="game mode: how fast someone must move to count, in body heights per second")
+
+    g = ap.add_argument_group("display and alerts")
+    g.add_argument("--hide-motion", action="store_true", help="don't draw plain motion boxes")
+    g.add_argument("--show-motion", action="store_true", help="draw plain motion boxes in game mode too")
+    g.add_argument("--show-still", action="store_true", help="also box people who aren't moving")
+    g.add_argument("--no-hud", action="store_true", help="hide the status bar")
+    g.add_argument("--beep", action="store_true", help="beep when a moving person appears")
+    g.add_argument("--notify", action="store_true", help="desktop notification when a moving person appears")
+    g.add_argument("--save-dir", help="save a snapshot to this folder when a moving person appears")
+    g.add_argument("--cooldown", type=float, default=10, help="seconds between alerts")
+
+    g = ap.add_argument_group("training data for a game-specific model (see README)")
+    g.add_argument("--collect", metavar="DIR", help="save frames + pre-filled person labels here")
+    g.add_argument("--collect-every", type=float, default=2.0, help="seconds between saved frames")
+    g.add_argument("--stop-after", type=float, help=argparse.SUPPRESS)   # for testing
+    g.add_argument("--self-test", action="store_true", help=argparse.SUPPRESS)
+    g.add_argument("--settings", action="store_true", help="open the settings window first")
+    return ap.parse_args(argv)
+
+
+def main(argv=None):
+    raw = sys.argv[1:] if argv is None else list(argv)
+    args = parse_args(raw)
+    if args.self_test:
+        return self_test()
+    use_launcher = not raw or args.settings      # double-clicked, or asked for it
+
+    if args.list_monitors:
+        with open_screen() as sct:
+            for i, m in enumerate(sct.monitors[1:], start=1):
+                note = "  (primary)" if i == 1 else ""
+                print(f"{i}: {m['width']}x{m['height']} at ({m['left']}, {m['top']}){note}")
+        return 0
+
+    det = args.detector.lower()
+    if det not in ("auto", "yolo", "onnx", "hog") and not det.endswith(".py"):
+        print("--detector should be auto, yolo, onnx, hog, or the path to your own .py file")
+        return 2
+
+    region = None
+    if args.region:
+        try:
+            x, y, w, h = (int(float(v)) for v in args.region.replace(" ", "").split(","))
+            region = (x, y, x + w, y + h)
+        except ValueError:
+            print("--region should look like 100,200,800,600 (x,y,width,height)")
+            return 2
+
+    # Linux on Wayland: draw through XWayland so the overlay can stay on top
+    # (screen capture needs an X11 session anyway - see README).
+    if sys.platform.startswith("linux") and os.environ.get("WAYLAND_DISPLAY") and os.environ.get("DISPLAY"):
+        os.environ.setdefault("QT_QPA_PLATFORM", "xcb")
+
+    # Qt first, so it sets up high-DPI handling before the screen grabber does.
+    app = QApplication(sys.argv[:1])
+    app.setQuitOnLastWindowClosed(False)
+    app.setWindowIcon(QIcon(str(resource("icon.png"))) if resource("icon.png").exists() else QIcon())
+
+    if use_launcher:
+        with open_screen() as sct:
+            launcher = Launcher(sct.monitors)
+        if launcher.exec() != QDialog.DialogCode.Accepted:
+            return 0
+        launcher.apply(args)
+
+    with open_screen() as sct:
+        monitors = sct.monitors
+        if not 1 <= args.monitor < len(monitors):
+            print(f"There is no monitor {args.monitor}. Run with --list-monitors to see them.")
+            return 2
+        mon = monitors[args.monitor]
+        shot = grab(sct, mon) if args.select_region else None
+    screen = match_screen(mon)
+
+    if args.select_region:
+        region = RegionSelector(screen, shot).pick()
+        if region:
+            x1, y1, x2, y2 = region
+            print(f"Watching {x2 - x1}x{y2 - y1} at ({x1}, {y1}). "
+                  f"To reuse it next time: --region {x1},{y1},{x2 - x1},{y2 - y1}", flush=True)
+        else:
+            print("No region picked - watching the whole monitor.", flush=True)
+
+    overlay = Overlay(screen)
+    overlay.show()
+    hidden = exclude_from_capture(overlay)
+    if hidden:
+        print("Overlay is hidden from screen capture (it won't show in screenshots or recordings).", flush=True)
+
+    worker = Worker(args, region)
+    worker.overlay_captured = not hidden
+    thread = QThread()
+    worker.moveToThread(thread)
+    thread.started.connect(worker.run)
+    worker.result.connect(overlay.show_result)
+    tray = make_tray(app, worker, overlay, args)
+
+    def on_alert(msg):
+        if args.beep:
+            QApplication.beep()
+        if args.notify and tray:
+            tray.showMessage("Person moving", msg, QSystemTrayIcon.MessageIcon.Warning, 4000)
+    worker.alert.connect(on_alert)
+
+    def shutdown():
+        worker.stop()
+        thread.quit()
+        thread.wait(5000)
+    app.aboutToQuit.connect(shutdown)
+
+    signal.signal(signal.SIGINT, lambda *_: app.quit())
+    ticker = QTimer()                       # lets Python notice Ctrl+C while Qt runs
+    ticker.timeout.connect(lambda: None)
+    ticker.start(250)
+    if args.stop_after:
+        QTimer.singleShot(int(args.stop_after * 1000), app.quit)
+
+    thread.start()
+    print("Overlay running. Quit from the tray icon or press Ctrl+C here.", flush=True)
+    return app.exec()
+
+
+def run():
+    frozen = getattr(sys, "frozen", False)
+    if frozen and (sys.stdout is None or sys.stderr is None):
+        # Packaged without a console: keep a log instead.
+        log = open(app_dir() / "log.txt", "a", buffering=1, encoding="utf-8")
+        sys.stdout = sys.stderr = log
+        print(f"\n--- {datetime.now():%Y-%m-%d %H:%M:%S} ---")
+    try:
+        return main()
+    except Exception as e:
+        traceback.print_exc()
+        if frozen:
+            QApplication.instance() or QApplication(sys.argv[:1])
+            QMessageBox.critical(None, "Motion Overlay", f"Something went wrong:\n\n{e}\n\n"
+                                 f"Details are in {app_dir() / 'log.txt'}")
+            return 1
+        raise
+
+
+if __name__ == "__main__":
+    sys.exit(run())
