@@ -15,7 +15,9 @@ Good for keeping an eye on a security-camera grid, a video call, or any video pl
 
 Download **MotionOverlay.exe** from the repository's Releases page (the newest "Motion Overlay for Windows" build) and double-click it. Nothing else to install.
 
-- It opens a small settings window: pick the monitor, normal or game mode, an area, beeps, and snapshots. It remembers your choices. Press **Start**.
+- It opens a window where you pick the monitor, normal or game mode, an area, beeps and snapshots, then press **Start**. It remembers your choices.
+- The window stays open while the overlay runs. Use **Stop**, **Pause** or **Hide boxes** there, and close the window to quit. Opening the app again brings this window back instead of starting a second copy.
+- **Find small people** zooms in on parts of the screen in turn, so it finds people who are small on screen. Expect it to run slower.
 - The first launch takes a few seconds while it unpacks itself.
 - Windows may say "Windows protected your PC", because the app isn't signed by a known publisher. Click **More info → Run anyway**.
 - Problems are logged to `%LOCALAPPDATA%\MotionOverlay\log.txt`.
@@ -112,6 +114,8 @@ The built-in AI (YOLO) learned from real photos. It works on realistic games but
 | `--device 0` | Run YOLO on an NVIDIA GPU (`mps` on Apple Silicon) |
 | `--model yolo11s.pt` | A bigger, more accurate (slower) YOLO model |
 | `--no-crops` | Faster, but misses people who are small on screen |
+| `--small-people` | Also check the picture in zoomed-in tiles: finds small people, but slower |
+| `--keep 2` | Seconds a box keeps following someone after the detector last saw them |
 | `--detector onnx` | YOLO through OpenCV, no PyTorch needed (what the Windows app uses) |
 | `--detector hog` | OpenCV's older built-in detector (less accurate) |
 | `--settings` | Open the settings window even when giving other options |
@@ -137,9 +141,10 @@ The overlay handles motion, crops, moving vs. still, drawing and alerts around w
 ## How normal mode works
 
 1. Grabs the screen about 12 times a second and compares each frame with a running average of recent frames. A big sudden change, like switching windows or scrolling, is treated as a new scene rather than motion.
-2. Runs the person detector only while something is moving, about 5 times a second at most. It checks the whole picture and close-ups around each motion area, so small people in a camera tile are still found.
-3. A person box that overlaps motion counts as a moving person and triggers the alert.
-4. The overlay's own boxes are masked out of the motion check so they never trigger themselves. On Windows 10 (version 2004 or later) and Windows 11, the overlay is also hidden from screen capture, so it won't appear in your screenshots or recordings either.
+2. Keeps each box on its person between checks by following the picture inside it from frame to frame (optical flow), for up to `--keep` seconds after the detector last saw them.
+3. Runs the person detector only while something is moving, about 5 times a second at most. It checks the whole picture and close-ups around each motion area, so small people in a camera tile are still found.
+4. A person box that overlaps motion counts as a moving person and triggers the alert.
+5. The overlay's own boxes are masked out of the motion check so they never trigger themselves. On Windows 10 (version 2004 or later) and Windows 11, the overlay is also hidden from screen capture, so it won't appear in your screenshots or recordings either.
 
 ## Platform notes
 

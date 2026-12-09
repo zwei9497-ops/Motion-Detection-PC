@@ -55,8 +55,9 @@ for _var in ("QT_QPA_PLATFORM_PLUGIN_PATH", "QT_QPA_FONTDIR"):
 import mss  # noqa: E402
 from PySide6.QtCore import QEventLoop, QObject, QRectF, QSettings, QThread, QTimer, Qt, Signal, Slot  # noqa: E402
 from PySide6.QtGui import QAction, QColor, QFont, QGuiApplication, QIcon, QImage, QPainter, QPen, QPixmap  # noqa: E402
-from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog,  # noqa: E402
-                               QDialogButtonBox, QGroupBox, QLabel, QMenu, QMessageBox, QRadioButton,
+from PySide6.QtNetwork import QLocalServer, QLocalSocket  # noqa: E402
+from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QComboBox, QGroupBox,  # noqa: E402
+                               QHBoxLayout, QLabel, QMenu, QMessageBox, QPushButton, QRadioButton,
                                QSystemTrayIcon, QVBoxLayout, QWidget)
 
 
@@ -428,9 +429,9 @@ def place_label(text, box, frame_w, u):
 # --------------------------------------------------------------------------
 # Finding people (shared by both modes)
 # --------------------------------------------------------------------------
-def find_people(detector, roi, motion, crops=True):
-    """Run the detector on the whole picture plus close-ups around motion
-    (which helps with people who are small on screen)."""
+def find_people(detector, roi, motion, crops=True, tiles=()):
+    """Run the detector on the whole picture, close-ups around motion, and any
+    extra tiles (x1, y1, x2, y2) - all of which help with small people."""
     h, w = roi.shape[:2]
     images, offsets = [roi], [(0, 0)]
     if crops and motion:
@@ -446,6 +447,9 @@ def find_people(detector, roi, motion, crops=True):
             y0 = max(0, min(h - side, cy - side // 2))
             images.append(roi[y0:y0 + side, x0:x0 + side])
             offsets.append((x0, y0))
+    for x1, y1, x2, y2 in tiles:
+        images.append(roi[y1:y2, x1:x2])
+        offsets.append((x1, y1))
     if hasattr(detector, "detect_many"):
         batches = detector.detect_many(images)
     else:
@@ -455,6 +459,92 @@ def find_people(detector, roi, motion, crops=True):
     dets = [d for d in dets if d[2] - d[0] >= 6 and d[3] - d[1] >= 6]
     return [(int(d[0]), int(d[1]), int(math.ceil(d[2])), int(math.ceil(d[3])), float(d[4]))
             for d in nms(dets)]
+
+
+class TileSweep:
+    """'Find small people': the watched area cut into overlapping tiles of about
+    400 pixels, a few checked each time in rotation, so the detector sees small
+    people closer to full size (it shrinks whatever it's given to 640 pixels)."""
+
+    def __init__(self, enabled, per_check=3, size=400):
+        self.enabled, self.per_check, self.size = enabled, per_check, size
+        self.grid, self.shape, self.cursor = [], None, 0
+
+    def next(self, w, h, all_of_them=False):
+        if not self.enabled:
+            return []
+        if self.shape != (w, h):
+            nx, ny = max(1, round(w / self.size)), max(1, round(h / self.size))
+            tw, th = w / nx, h / ny
+            self.grid = [(int(max(0, i * tw - 0.1 * tw)), int(max(0, j * th - 0.1 * th)),
+                          int(min(w, (i + 1) * tw + 0.1 * tw)), int(min(h, (j + 1) * th + 0.1 * th)))
+                         for j in range(ny) for i in range(nx)] if nx * ny > 1 else []
+            self.shape, self.cursor = (w, h), 0
+        if all_of_them or len(self.grid) <= self.per_check:
+            return list(self.grid)
+        out = [self.grid[(self.cursor + k) % len(self.grid)] for k in range(self.per_check)]
+        self.cursor = (self.cursor + self.per_check) % len(self.grid)
+        return out
+
+
+class BoxFollower:
+    """Keeps boxes on people between detector checks: each frame, a box moves
+    the way the picture inside it moved (optical flow on a few dozen points)."""
+
+    def __init__(self, work_width=960):
+        self.work_width = work_width
+        self.reset()
+
+    def reset(self):
+        self.prev = self.cur = None
+        self.s = 1.0
+
+    def update(self, frame):
+        h, w = frame.shape[:2]
+        s = min(1.0, self.work_width / float(w))
+        small = cv2.resize(frame, (max(1, int(round(w * s))), max(1, int(round(h * s)))),
+                           interpolation=cv2.INTER_AREA) if s < 1 else frame
+        gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+        same = self.cur is not None and self.cur.shape == gray.shape
+        self.prev, self.cur, self.s = (self.cur if same else None), gray, s
+
+    def follow(self, box):
+        """Return (moved box, ok) in full-size pixels."""
+        if self.prev is None:
+            return box, False
+        s = self.s
+        x1, y1, x2, y2 = (v * s for v in box[:4])
+        bw, bh = x2 - x1, y2 - y1
+        H, W = self.prev.shape
+        # the middle of the box: mostly person, little background
+        ix1, iy1 = int(max(0, x1 + 0.15 * bw)), int(max(0, y1 + 0.08 * bh))
+        ix2, iy2 = int(min(W, x2 - 0.15 * bw)), int(min(H, y2 - 0.08 * bh))
+        if ix2 - ix1 < 4 or iy2 - iy1 < 4:
+            return box, False
+        pts = cv2.goodFeaturesToTrack(self.prev[iy1:iy2, ix1:ix2], 40, 0.01,
+                                      max(2.0, min(bw, bh) / 12), blockSize=3)
+        if pts is None or len(pts) < 5:
+            return box, False
+        pts = (pts + np.float32([ix1, iy1])).astype(np.float32)
+        lk = {"winSize": (15, 15), "maxLevel": 3}
+        nxt, st, _ = cv2.calcOpticalFlowPyrLK(self.prev, self.cur, pts, None, **lk)
+        back, st2, _ = cv2.calcOpticalFlowPyrLK(self.cur, self.prev, nxt, None, **lk)
+        ok = (st.ravel() == 1) & (st2.ravel() == 1) & (np.linalg.norm(pts - back, axis=2).ravel() < 1.0)
+        if ok.sum() < 4:
+            return box, False
+        p0, p1 = pts[ok].reshape(-1, 2), nxt[ok].reshape(-1, 2)
+        dx, dy = np.median(p1 - p0, axis=0)
+        ratio = 1.0
+        if len(p0) >= 6:                       # grew or shrank (coming closer / going away)
+            i, j = np.triu_indices(len(p0), 1)
+            d0 = np.linalg.norm(p0[i] - p0[j], axis=1)
+            d1 = np.linalg.norm(p1[i] - p1[j], axis=1)
+            keep = d0 > 2
+            if keep.any():
+                ratio = float(np.clip(np.median(d1[keep] / d0[keep]), 0.9, 1.1))
+        cx, cy = (x1 + x2) / 2 + dx, (y1 + y2) / 2 + dy
+        nw, nh = bw * ratio, bh * ratio
+        return ((cx - nw / 2) / s, (cy - nh / 2) / s, (cx + nw / 2) / s, (cy + nh / 2) / s), True
 
 
 @dataclass
@@ -470,49 +560,82 @@ class Step:
 # --------------------------------------------------------------------------
 # Normal mode: the screen itself is still, things on it move
 # --------------------------------------------------------------------------
+class Person:
+    """Normal mode: one person box, kept on them by the BoxFollower."""
+
+    def __init__(self, det, now):
+        self.box = tuple(float(v) for v in det[:4])
+        self.conf, self.seen, self.lost = det[4], now, 0
+
+
 class ClassicWatcher:
     def __init__(self, args, detector):
         self.args, self.detector = args, detector
         self.motion = MotionDetector(args.sensitivity, args.min_area)
+        self.follower = BoxFollower()
+        self.tiles = TileSweep(args.small_people)
         self.show_still = args.show_still
         self.reset()
 
     def reset(self):
         self.motion.reset()
-        self.people = []                 # (x1, y1, x2, y2, conf)
-        self.seen_at = self.last_det = -1e9
+        self.follower.reset()
+        self.people = []
+        self.last_det = -1e9
         self.was_moving = False
 
     def step(self, roi, now, ignore=()):
         a = self.args
+        h, w = roi.shape[:2]
         motion, _, _ = self.motion.update(roi, ignore)
         out = Step(motion=motion)
 
+        # Keep every box on its person between checks.
+        self.follower.update(roi)
+        for p in self.people:
+            p.box, ok = self.follower.follow(p.box)
+            p.lost = 0 if ok else p.lost + 1
+
         # Person detection runs only when it can matter.
-        if motion:
+        if a.small_people and (motion or self.people or self.show_still):
+            want = now - self.last_det >= max(a.detect_every, 0.4)
+        elif motion:
             want = now - self.last_det >= a.detect_every
         elif self.people:
             want = now - self.last_det >= 1.0
         else:
             want = self.show_still and now - self.last_det >= 3.0
         if want:
-            found = find_people(self.detector, roi, motion, a.crops)
+            found = find_people(self.detector, roi, motion, a.crops, self.tiles.next(w, h))
             out.detections = found
             self.last_det = now
-            if found:
-                self.people, self.seen_at = found, now
-            elif now - self.seen_at > a.hold:
-                self.people = []
+            self._match(found, now)
+
+        # Drop people not confirmed for a while, or that the follower lost track of.
+        self.people = [p for p in self.people
+                       if now - p.seen <= a.keep and (p.lost < 6 or now - p.seen <= a.hold)]
 
         # Moving = a person box that overlaps motion.
         n_moving = 0
         for p in self.people:
-            moving = any(intersection(p, m) / max(1, min(area(p), area(m))) >= 0.3 for m in motion)
+            moving = any(intersection(p.box, m) / max(1, min(area(p.box), area(m))) >= 0.3 for m in motion)
             n_moving += moving
-            out.people.append((p[:4], p[4], "moving" if moving else "still"))
+            out.people.append((tuple(int(round(v)) for v in p.box), p.conf, "moving" if moving else "still"))
         out.new_moving = n_moving if n_moving and not self.was_moving else 0
         self.was_moving = n_moving > 0
         return out
+
+    def _match(self, found, now):
+        pairs = sorted(((iou(p.box, d), pi, di) for pi, p in enumerate(self.people)
+                        for di, d in enumerate(found) if iou(p.box, d) >= 0.2), reverse=True)
+        used_p, used_d = set(), set()
+        for _, pi, di in pairs:
+            if pi not in used_p and di not in used_d:
+                used_p.add(pi)
+                used_d.add(di)
+                p, d = self.people[pi], found[di]
+                p.box, p.conf, p.seen, p.lost = tuple(float(v) for v in d[:4]), d[4], now, 0
+        self.people += [Person(d, now) for di, d in enumerate(found) if di not in used_d]
 
 
 # --------------------------------------------------------------------------
@@ -693,6 +816,8 @@ class Track:
         self.vx = self.vy = self.vs = 0.0      # movement through the world, body heights per second
         self.over = self.glitches = 0          # checks in a row above the speed limit / odd-sized boxes
         self.missed = 0                        # person checks in a row that didn't find it
+        self.vis = self.box                    # where the person actually is now (BoxFollower)
+        self.lost = 0                          # frames in a row the follower couldn't follow it
         self.cam_sum = self.scr_sum = 0.0      # for spotting things that move with the camera
         self.moving = self.locked = self.announced = False
         self.moving_until = -1e9
@@ -714,11 +839,14 @@ class GameWatcher:
     def __init__(self, args, detector):
         self.args, self.detector = args, detector
         self.camera = CameraMotion(max(args.sensitivity, 30), max(args.min_area, 0.0008))
+        self.follower = BoxFollower()
+        self.tiles = TileSweep(args.small_people)
         self.show_still = args.show_still
         self.reset()
 
     def reset(self):
         self.camera.reset()
+        self.follower.reset()
         self.tracks = []
         self.last_det = -1e9
         self.started = False
@@ -744,19 +872,28 @@ class GameWatcher:
             out.status = "camera lost"
         self.started = True
 
+        # Keep each box on its person between checks (what the picture inside it did).
+        self.follower.update(roi)
+        for t in self.tracks:
+            vis, ok = self.follower.follow(t.vis)
+            t.vis, t.lost = (vis, 0) if ok else (t.shown(now), t.lost + 1)
+
         if now - self.last_det >= a.detect_every:
-            dets = [d for d in find_people(self.detector, roi, motion, a.crops)
+            h, w = roi.shape[:2]
+            dets = [d for d in find_people(self.detector, roi, motion, a.crops, self.tiles.next(w, h))
                     if self.camera.hud_share(d) < 0.5]
             out.detections = dets
             self._match(dets, now)
             self.last_det = now
 
-        self.tracks = [t for t in self.tracks if now - t.seen <= max(a.hold, 1.0)]
+        # Keep people up to --keep seconds after the detector last saw them, as long
+        # as the follower still has them; without the follower, only briefly.
+        self.tracks = [t for t in self.tracks if now - t.seen <= max(a.keep, 1.0)]
         for t in self.tracks:
-            if t.locked or t.missed > 1:
-                continue                               # your own character / HUD portrait, or not seen lately
+            if t.locked or (t.missed > 1 and t.lost > 5):
+                continue                               # your own character / HUD portrait, or lost
             moving = t.moving or now < t.moving_until
-            out.people.append((tuple(int(round(v)) for v in t.shown(now)), t.conf,
+            out.people.append((tuple(int(round(v)) for v in t.vis), t.conf,
                                "moving" if moving else "still"))
             if moving and not t.announced:
                 out.new_moving += 1
@@ -770,7 +907,7 @@ class GameWatcher:
             for di, d in enumerate(dets):
                 h = max(1.0, t.pred[3] - t.pred[1])
                 r = (d[3] - d[1]) / h
-                overlap = max(iou(shown, d), iou(t.pred, d), iou(t.box, d))
+                overlap = max(iou(t.vis, d), iou(shown, d), iou(t.pred, d), iou(t.box, d))
                 # Fast movers can jump clear of their old box between checks, so
                 # also accept the nearest same-size person within ~0.7 body heights.
                 gap = math.hypot(*(a - b for a, b in zip(center(d), center(shown)))) / h
@@ -785,6 +922,7 @@ class GameWatcher:
                 used_d.add(di)
                 self.tracks[ti].missed = 0
                 self._update(self.tracks[ti], dets[di], now)
+                self.tracks[ti].vis, self.tracks[ti].lost = tuple(float(v) for v in dets[di][:4]), 0
         for ti, t in enumerate(self.tracks):
             if ti not in used_t:
                 t.missed += 1
@@ -968,7 +1106,7 @@ class Worker(QObject):
                 if self.paused:
                     if not paused_shown:
                         r = Result(fw, fh, region, show_region=not full)
-                        self._hud(r, "Paused  ·  tray icon > Pause to resume", (160, 160, 160, 255))
+                        self._hud(r, "Paused", (160, 160, 160, 255))
                         self.result.emit(r)
                         drawn.append((time.monotonic(), r.shapes()))
                         paused_shown = True
@@ -1221,11 +1359,9 @@ class RegionSelector(QWidget):
 # --------------------------------------------------------------------------
 # Settings window (shown when started without options, e.g. double-clicked)
 # --------------------------------------------------------------------------
-class Launcher(QDialog):
+class SettingsForm(QWidget):
     def __init__(self, monitors):
         super().__init__()
-        self.setWindowTitle("Motion Overlay")
-        self.setMinimumWidth(460)
         self.store = QSettings("MotionOverlay", "MotionOverlay")
         lay = QVBoxLayout(self)
 
@@ -1254,27 +1390,19 @@ class Launcher(QDialog):
         lay.addWidget(self._group("Mode", [self.normal, self.game]))
         lay.addWidget(self._group("Area", [self.whole, self.pick]))
 
+        self.small = QCheckBox("Find small people (zooms in on parts of the screen - slower)")
         self.still = QCheckBox("Also box people standing still")
         self.motion = QCheckBox("Show plain motion boxes (normal mode)")
         self.beep = QCheckBox("Beep when someone starts moving")
         self.notify = QCheckBox("Desktop notification when someone starts moving")
         self.snap = QCheckBox(f"Save a snapshot when someone starts moving (to {snapshot_dir()})")
-        for box, key, default in ((self.still, "still", False), (self.motion, "motion", True), (self.beep, "beep", False),
+        for box, key, default in ((self.small, "small", False), (self.still, "still", False),
+                                  (self.motion, "motion", True), (self.beep, "beep", False),
                                   (self.notify, "notify", False), (self.snap, "snap", False)):
             box.setChecked(self._b(key, default))
-        lay.addWidget(self._group("Options", [self.still, self.motion, self.beep, self.notify, self.snap]))
+        lay.addWidget(self._group("Options", [self.small, self.still, self.motion, self.beep, self.notify, self.snap]))
 
-        tip = QLabel("While it runs, use the red icon by the clock (it may be under the ^ arrow) to pause, "
-                     "hide or quit. For games, set the game to borderless windowed.")
-        tip.setWordWrap(True)
-        tip.setStyleSheet("color: gray")
-        lay.addWidget(tip)
-        buttons = QDialogButtonBox()
-        buttons.addButton("Start", QDialogButtonBox.ButtonRole.AcceptRole)
-        buttons.addButton("Quit", QDialogButtonBox.ButtonRole.RejectRole)
-        buttons.accepted.connect(self.accept)
-        buttons.rejected.connect(self.reject)
-        lay.addWidget(buttons)
+        lay.setContentsMargins(0, 0, 0, 0)
 
     def _b(self, key, default):
         return str(self.store.value(key, default)).lower() in ("true", "1")
@@ -1291,15 +1419,234 @@ class Launcher(QDialog):
         args.monitor = int(self.monitor.currentData())
         args.game = self.game.isChecked()
         args.select_region = self.pick.isChecked()
+        args.small_people = self.small.isChecked()
         args.show_still = self.still.isChecked()
         args.hide_motion = not self.motion.isChecked()
         args.beep = self.beep.isChecked()
         args.notify = self.notify.isChecked()
         args.save_dir = str(snapshot_dir()) if self.snap.isChecked() else None
         for key, val in (("monitor", args.monitor), ("game", args.game), ("pick", args.select_region),
-                         ("still", args.show_still), ("motion", not args.hide_motion), ("beep", args.beep),
+                         ("small", args.small_people), ("still", args.show_still),
+                         ("motion", not args.hide_motion), ("beep", args.beep),
                          ("notify", args.notify), ("snap", self.snap.isChecked())):
             self.store.setValue(key, val)
+
+
+
+class Running:
+    """One run of the overlay: the see-through window plus the worker thread."""
+
+    def __init__(self, app, args, notify=None):
+        self.args = args
+        region = None
+        if args.region:
+            x, y, w, h = (int(float(v)) for v in args.region.replace(" ", "").split(","))
+            region = (x, y, x + w, y + h)
+        with open_screen() as sct:
+            monitors = sct.monitors
+            if not 1 <= args.monitor < len(monitors):
+                raise ValueError(f"There is no monitor {args.monitor}.")
+            mon = monitors[args.monitor]
+            shot = grab(sct, mon) if args.select_region else None
+        screen = match_screen(mon)
+        if args.select_region:
+            region = RegionSelector(screen, shot).pick()
+            if region:
+                x1, y1, x2, y2 = region
+                print(f"Watching {x2 - x1}x{y2 - y1} at ({x1}, {y1}). "
+                      f"To reuse it next time: --region {x1},{y1},{x2 - x1},{y2 - y1}", flush=True)
+
+        self.overlay = Overlay(screen)
+        self.overlay.show()
+        hidden = exclude_from_capture(self.overlay)
+        if hidden:
+            print("Overlay is hidden from screen capture (it won't show in screenshots or recordings).", flush=True)
+        self.worker = Worker(args, region)
+        self.worker.overlay_captured = not hidden
+        self.thread = QThread()
+        self.worker.moveToThread(self.thread)
+        self.thread.started.connect(self.worker.run)
+        self.worker.result.connect(self.overlay.show_result)
+
+        def on_alert(msg):
+            if args.beep:
+                QApplication.beep()
+            if args.notify and notify:
+                notify(msg)
+        self.worker.alert.connect(on_alert)
+        self.thread.start()
+
+    def stop(self):
+        self.worker.stop()
+        self.thread.quit()
+        self.thread.wait(5000)
+        self.overlay.close()
+        self.overlay.deleteLater()
+
+
+class ControlWindow(QWidget):
+    """The window you get by double-clicking the app. It stays open while the
+    overlay runs, so you can stop, pause or change settings from it."""
+
+    def __init__(self, app, args, monitors):
+        super().__init__()
+        self.app, self.args, self.run = app, args, None
+        self.setWindowTitle("Motion Overlay")
+        self.setMinimumWidth(480)
+        lay = QVBoxLayout(self)
+        self.form = SettingsForm(monitors)
+        lay.addWidget(self.form)
+
+        self.status = QLabel("Stopped. Choose your settings and press Start.")
+        self.status.setWordWrap(True)
+        self.status.setStyleSheet("padding: 6px; background: #20222a; color: #eee; border-radius: 4px")
+        lay.addWidget(self.status)
+
+        row = QHBoxLayout()
+        self.start = QPushButton("Start")
+        self.start.setDefault(True)
+        self.pause = QPushButton("Pause")
+        self.pause.setCheckable(True)
+        self.hide_btn = QPushButton("Hide boxes")
+        self.hide_btn.setCheckable(True)
+        quit_btn = QPushButton("Quit")
+        for w in (self.start, self.pause, self.hide_btn):
+            row.addWidget(w)
+        row.addStretch(1)
+        row.addWidget(quit_btn)
+        lay.addLayout(row)
+        tip = QLabel("Closing this window stops the overlay. You can minimize it while the overlay runs. "
+                     "For games, set the game to borderless windowed.")
+        tip.setWordWrap(True)
+        tip.setStyleSheet("color: gray")
+        lay.addWidget(tip)
+
+        self.start.clicked.connect(self.toggle)
+        self.pause.toggled.connect(self._pause)
+        self.hide_btn.toggled.connect(self._hide)
+        quit_btn.clicked.connect(self.close)
+        self.tray = self._make_tray()
+        self._last_status = 0.0
+        self._set_running(False)
+
+    # -- tray icon (optional extra way to reach the same buttons) ---------------
+    def _make_tray(self):
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            return None
+        tray = QSystemTrayIcon(tray_icon(), self)
+        tray.setToolTip("Motion Overlay")
+        menu = QMenu()
+        show = QAction("Show window", menu)
+        show.triggered.connect(self.bring_to_front)
+        self.tray_toggle = QAction("Start", menu)
+        self.tray_toggle.triggered.connect(self.toggle)
+        quit_act = QAction("Quit", menu)
+        quit_act.triggered.connect(self.close)
+        for act in (show, self.tray_toggle, quit_act):
+            menu.addAction(act)
+        tray.setContextMenu(menu)
+        tray.activated.connect(lambda reason: self.bring_to_front()
+                               if reason == QSystemTrayIcon.ActivationReason.Trigger else None)
+        tray._menu = menu
+        tray.show()
+        return tray
+
+    def bring_to_front(self):
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    # -- start / stop -------------------------------------------------------------
+    def toggle(self):
+        if self.run:
+            self.stop()
+        else:
+            self.begin()
+
+    def begin(self):
+        self.form.apply(self.args)
+        self.status.setText("Starting…")
+        self.app.processEvents()
+        try:
+            self.run = Running(self.app, self.args, notify=self._notify)
+        except Exception as e:
+            traceback.print_exc()
+            self.run = None
+            self.status.setText(f"Couldn't start: {e}")
+            return
+        self.run.worker.result.connect(self._show_status)
+        self._set_running(True)
+
+    def stop(self):
+        if self.run:
+            self.run.stop()
+            self.run = None
+        self.pause.setChecked(False)
+        self.hide_btn.setChecked(False)
+        self._set_running(False)
+        self.status.setText("Stopped. Change settings if you like and press Start.")
+
+    def _set_running(self, on):
+        self.form.setEnabled(not on)
+        self.start.setText("Stop" if on else "Start")
+        self.pause.setEnabled(on)
+        self.hide_btn.setEnabled(on)
+        self.setWindowTitle("Motion Overlay - running" if on else "Motion Overlay")
+        if self.tray:
+            self.tray_toggle.setText("Stop" if on else "Start")
+            self.tray.setToolTip("Motion Overlay - running" if on else "Motion Overlay - stopped")
+
+    def _pause(self, on):
+        if self.run:
+            self.run.worker.paused = on
+        self.pause.setText("Resume" if on else "Pause")
+
+    def _hide(self, on):
+        if self.run:
+            self.run.overlay.setVisible(not on)
+        self.hide_btn.setText("Show boxes" if on else "Hide boxes")
+
+    def _notify(self, msg):
+        if self.tray:
+            self.tray.showMessage("Person moving", msg, QSystemTrayIcon.MessageIcon.Warning, 4000)
+
+    def _show_status(self, r):
+        now = time.monotonic()
+        if now - self._last_status < 0.5 or not self.run:     # twice a second is plenty
+            return
+        self._last_status = now
+        text = r.hud_text or "Running"
+        self.status.setText(("Paused - " if self.run.worker.paused else "Running - ") + text)
+
+    def closeEvent(self, e):
+        self.stop()
+        if self.tray:
+            self.tray.hide()
+        e.accept()
+        self.app.quit()
+
+
+INSTANCE_KEY = "MotionOverlay-" + (os.environ.get("USERNAME") or os.environ.get("USER") or "me")
+
+
+def already_running():
+    """If the app is already open, ask it to come to the front and return True."""
+    sock = QLocalSocket()
+    sock.connectToServer(INSTANCE_KEY)
+    if sock.waitForConnected(300):
+        sock.write(b"show")
+        sock.waitForBytesWritten(300)
+        sock.disconnectFromServer()
+        return True
+    return False
+
+
+def listen_for_second_launch(window):
+    QLocalServer.removeServer(INSTANCE_KEY)          # clean up after a crash
+    server = QLocalServer(window)
+    server.newConnection.connect(lambda: (server.nextPendingConnection(), window.bring_to_front()))
+    server.listen(INSTANCE_KEY)
+    return server
 
 
 def snapshot_dir():
@@ -1321,7 +1668,13 @@ def self_test():
         frame = grab(sct, mon)
     overlay = Overlay(match_screen(mon))
     overlay.show()
+    window = ControlWindow(app, parse_args([]), [mon, mon])
+    window.show()
     app.processEvents()
+    window.stop()
+    if window.tray:
+        window.tray.hide()
+    window.hide()
     overlay.close()
     det = build_detector(parse_args([]))
     test = np.full((720, 1280, 3), 90, np.uint8)
@@ -1348,10 +1701,7 @@ def match_screen(mon):
     return best
 
 
-def make_tray(app, worker, overlay, args):
-    if not QSystemTrayIcon.isSystemTrayAvailable():
-        print("(No system tray here - press Ctrl+C in this terminal to quit.)", flush=True)
-        return None
+def tray_icon():
     pm = QPixmap(64, 64)
     pm.fill(Qt.GlobalColor.transparent)
     p = QPainter(pm)
@@ -1360,8 +1710,14 @@ def make_tray(app, worker, overlay, args):
     p.setBrush(rgba(STYLE["moving"]["rgba"]))
     p.drawEllipse(6, 6, 52, 52)
     p.end()
+    return QIcon(pm)
 
-    tray = QSystemTrayIcon(QIcon(pm))
+
+def make_tray(app, worker, overlay, args):
+    if not QSystemTrayIcon.isSystemTrayAvailable():
+        print("(No system tray here - press Ctrl+C in this terminal to quit.)", flush=True)
+        return None
+    tray = QSystemTrayIcon(tray_icon())
     tray.setToolTip("Motion + person overlay")
     menu = QMenu()
 
@@ -1419,7 +1775,11 @@ def parse_args(argv=None):
     g.add_argument("--fps", type=float, default=12, help="frames per second to check")
     g.add_argument("--detect-every", type=float, default=0.2,
                    help="seconds between person checks (normal mode: only while there's motion)")
-    g.add_argument("--hold", type=float, default=0.6, help="seconds to keep a person box after a missed detection")
+    g.add_argument("--hold", type=float, default=0.6, help="seconds to keep a box the follower has lost")
+    g.add_argument("--keep", type=float, default=2.0,
+                   help="seconds a box keeps following someone after the detector last saw them")
+    g.add_argument("--small-people", action="store_true",
+                   help="also check the picture in zoomed-in tiles (finds small people, slower)")
     g.add_argument("--move-speed", type=float, default=0.4,
                    help="game mode: how fast someone must move to count, in body heights per second")
 
@@ -1461,11 +1821,9 @@ def main(argv=None):
         print("--detector should be auto, yolo, onnx, hog, or the path to your own .py file")
         return 2
 
-    region = None
     if args.region:
         try:
             x, y, w, h = (int(float(v)) for v in args.region.replace(" ", "").split(","))
-            region = (x, y, x + w, y + h)
         except ValueError:
             print("--region should look like 100,200,800,600 (x,y,width,height)")
             return 2
@@ -1480,58 +1838,6 @@ def main(argv=None):
     app.setQuitOnLastWindowClosed(False)
     app.setWindowIcon(QIcon(str(resource("icon.png"))) if resource("icon.png").exists() else QIcon())
 
-    if use_launcher:
-        with open_screen() as sct:
-            launcher = Launcher(sct.monitors)
-        if launcher.exec() != QDialog.DialogCode.Accepted:
-            return 0
-        launcher.apply(args)
-
-    with open_screen() as sct:
-        monitors = sct.monitors
-        if not 1 <= args.monitor < len(monitors):
-            print(f"There is no monitor {args.monitor}. Run with --list-monitors to see them.")
-            return 2
-        mon = monitors[args.monitor]
-        shot = grab(sct, mon) if args.select_region else None
-    screen = match_screen(mon)
-
-    if args.select_region:
-        region = RegionSelector(screen, shot).pick()
-        if region:
-            x1, y1, x2, y2 = region
-            print(f"Watching {x2 - x1}x{y2 - y1} at ({x1}, {y1}). "
-                  f"To reuse it next time: --region {x1},{y1},{x2 - x1},{y2 - y1}", flush=True)
-        else:
-            print("No region picked - watching the whole monitor.", flush=True)
-
-    overlay = Overlay(screen)
-    overlay.show()
-    hidden = exclude_from_capture(overlay)
-    if hidden:
-        print("Overlay is hidden from screen capture (it won't show in screenshots or recordings).", flush=True)
-
-    worker = Worker(args, region)
-    worker.overlay_captured = not hidden
-    thread = QThread()
-    worker.moveToThread(thread)
-    thread.started.connect(worker.run)
-    worker.result.connect(overlay.show_result)
-    tray = make_tray(app, worker, overlay, args)
-
-    def on_alert(msg):
-        if args.beep:
-            QApplication.beep()
-        if args.notify and tray:
-            tray.showMessage("Person moving", msg, QSystemTrayIcon.MessageIcon.Warning, 4000)
-    worker.alert.connect(on_alert)
-
-    def shutdown():
-        worker.stop()
-        thread.quit()
-        thread.wait(5000)
-    app.aboutToQuit.connect(shutdown)
-
     signal.signal(signal.SIGINT, lambda *_: app.quit())
     ticker = QTimer()                       # lets Python notice Ctrl+C while Qt runs
     ticker.timeout.connect(lambda: None)
@@ -1539,7 +1845,32 @@ def main(argv=None):
     if args.stop_after:
         QTimer.singleShot(int(args.stop_after * 1000), app.quit)
 
-    thread.start()
+    if use_launcher:
+        # Double-clicked: one window that stays open to start, stop and pause.
+        if already_running():
+            return 0
+        with open_screen() as sct:
+            window = ControlWindow(app, args, sct.monitors)
+        window.show()
+        exclude_from_capture(window)      # its changing text shouldn't count as motion
+        server = listen_for_second_launch(window)
+        app.aboutToQuit.connect(window.stop)
+        if args.stop_after:               # for testing: start right away
+            QTimer.singleShot(500, window.begin)
+        code = app.exec()
+        server.close()
+        return code
+
+    try:
+        run = Running(app, args)
+    except ValueError as e:
+        print(f"{e} Run with --list-monitors to see them.")
+        return 2
+    tray = make_tray(app, run.worker, run.overlay, args)
+    if tray and args.notify:
+        run.worker.alert.connect(lambda msg: tray.showMessage("Person moving", msg,
+                                                              QSystemTrayIcon.MessageIcon.Warning, 4000))
+    app.aboutToQuit.connect(run.stop)
     print("Overlay running. Quit from the tray icon or press Ctrl+C here.", flush=True)
     return app.exec()
 
