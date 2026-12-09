@@ -2,6 +2,8 @@ numpy
 opencv-python
 mss
 PySide6
-# Optional: YOLO through PyTorch (faster with an NVIDIA GPU). Without it the
-# program runs the same YOLO model through OpenCV (models/yolo11n.onnx).
+# YOLO through ONNX Runtime (uses the graphics card on Windows via DirectML)
+onnxruntime-directml; sys_platform == "win32"
+onnxruntime; sys_platform != "win32"
+# Optional: YOLO through PyTorch instead (handy with an NVIDIA GPU, or for training)
 ultralytics

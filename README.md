@@ -18,11 +18,13 @@ Download **MotionOverlay.exe** from the repository's Releases page (the newest "
 - It opens a window where you pick the monitor, normal or game mode, an area, beeps and snapshots, then press **Start**. It remembers your choices.
 - The window stays open while the overlay runs. Use **Stop**, **Pause** or **Hide boxes** there, and close the window to quit. Opening the app again brings this window back instead of starting a second copy.
 - **Find small people** zooms in on parts of the screen in turn, so it finds people who are small on screen. Expect it to run slower.
+- **Look:** turn the boxes off or on, and show a marker above each person's head. The marker is the built-in arrow or any picture you choose; a solid background like a JPG's is made see-through. It stays a fixed size, at full strength for people moving and faded for people standing still. While it runs, the **Boxes** and **Marker** buttons switch them on and off.
+- The person detector runs on your graphics card when it can (any DirectX 12 card: NVIDIA, AMD or Intel), otherwise on the CPU. The status line says which. It runs alongside the drawing, so boxes keep moving smoothly between checks.
 - The first launch takes a few seconds while it unpacks itself.
 - Windows may say "Windows protected your PC", because the app isn't signed by a known publisher. Click **More info → Run anyway**.
 - Problems are logged to `%LOCALAPPDATA%\MotionOverlay\log.txt`.
 
-The app runs YOLO through OpenCV on the CPU. For NVIDIA-GPU speed, or the command-line options below, use the Python version.
+For the command-line options below, use the Python version.
 
 ## Python version
 
@@ -114,9 +116,12 @@ The built-in AI (YOLO) learned from real photos. It works on realistic games but
 | `--device 0` | Run YOLO on an NVIDIA GPU (`mps` on Apple Silicon) |
 | `--model yolo11s.pt` | A bigger, more accurate (slower) YOLO model |
 | `--no-crops` | Faster, but misses people who are small on screen |
+| `--marker [IMAGE]` | Draw a marker above each person's head: your picture, or the built-in arrow |
+| `--no-boxes` | Don't draw boxes around people (with `--marker`, shows just the markers) |
 | `--small-people` | Also check the picture in zoomed-in tiles: finds small people, but slower |
 | `--keep 2` | Seconds a box keeps following someone after the detector last saw them |
-| `--detector onnx` | YOLO through OpenCV, no PyTorch needed (what the Windows app uses) |
+| `--detector onnx` | YOLO through ONNX Runtime, on the graphics card if possible (what the Windows app uses) |
+| `--detector opencv` | YOLO through OpenCV's DNN module (CPU) |
 | `--detector hog` | OpenCV's older built-in detector (less accurate) |
 | `--settings` | Open the settings window even when giving other options |
 | `--collect DIR` | Save frames and labels for training (see above) |

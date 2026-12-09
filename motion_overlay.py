@@ -36,6 +36,7 @@ import math
 import os
 import signal
 import sys
+import threading
 import time
 import traceback
 from collections import deque
@@ -56,8 +57,8 @@ import mss  # noqa: E402
 from PySide6.QtCore import QEventLoop, QObject, QRectF, QSettings, QThread, QTimer, Qt, Signal, Slot  # noqa: E402
 from PySide6.QtGui import QAction, QColor, QFont, QGuiApplication, QIcon, QImage, QPainter, QPen, QPixmap  # noqa: E402
 from PySide6.QtNetwork import QLocalServer, QLocalSocket  # noqa: E402
-from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QComboBox, QGroupBox,  # noqa: E402
-                               QHBoxLayout, QLabel, QMenu, QMessageBox, QPushButton, QRadioButton,
+from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QComboBox, QFileDialog,  # noqa: E402
+                               QGroupBox, QHBoxLayout, QLabel, QMenu, QMessageBox, QPushButton, QRadioButton,
                                QSystemTrayIcon, QVBoxLayout, QWidget)
 
 
@@ -74,6 +75,45 @@ LABEL_PX = 15      # label text size
 HUD_PX = 16        # status bar text size
 CHAR_W = 0.64      # generous average character width, as a share of text size
 ALERT_SECONDS = 1.5
+MARKER_PX = 44     # marker size above heads (fixed - it doesn't grow or shrink with the person)
+
+
+def marker_rect(b, u, frame_w, top=None):
+    """Where the marker goes: centred just above the person's box (or its label)."""
+    m = MARKER_PX * u
+    x = min(max(0.0, (b[0] + b[2]) / 2 - m / 2), frame_w - m)
+    y = max(0.0, (b[1] if top is None else top) - m - 4 * u)
+    return (x, y, x + m, y + m)
+
+
+def load_marker(spec):
+    """A marker image as RGBA: 'builtin', or a picture file. A solid background
+    (like a JPG's) is made see-through, and the picture is cropped to its content."""
+    if not spec:
+        return None
+    if spec == "builtin":
+        S = 128
+        img = np.zeros((S, S, 4), np.uint8)
+        tri = np.array([[14, 22], [114, 22], [64, 110]], np.int32)           # arrow pointing down at them
+        cv2.fillPoly(img, [tri], (255, 255, 255, 255), cv2.LINE_AA)
+        cv2.fillPoly(img, [np.array([[30, 32], [98, 32], [64, 92]], np.int32)], (55, 55, 255, 255), cv2.LINE_AA)
+        return cv2.cvtColor(img, cv2.COLOR_BGRA2RGBA)
+    data = np.fromfile(str(spec), np.uint8)
+    img = cv2.imdecode(data, cv2.IMREAD_UNCHANGED) if data.size else None
+    if img is None:
+        return None
+    if img.ndim == 2:
+        img = cv2.cvtColor(img, cv2.COLOR_GRAY2BGRA)
+    elif img.shape[2] == 3:
+        corners = np.array([img[0, 0], img[0, -1], img[-1, 0], img[-1, -1]], np.float32)
+        bg = np.median(corners, axis=0)
+        dist = np.linalg.norm(img.astype(np.float32) - bg, axis=2)
+        alpha = np.clip((dist - 25) * 8, 0, 255).astype(np.uint8)            # soft edge
+        img = np.dstack([img, alpha])
+    ys, xs = np.where(img[:, :, 3] > 20)
+    if len(xs):
+        img = img[ys.min():ys.max() + 1, xs.min():xs.max() + 1]
+    return cv2.cvtColor(img, cv2.COLOR_BGRA2RGBA)
 
 
 # --------------------------------------------------------------------------
@@ -323,33 +363,77 @@ def resource(*parts):
     return base.joinpath(*parts)
 
 
-class OnnxPersonDetector:
-    """The same YOLO model run by OpenCV's own DNN module - no PyTorch needed.
-    This is what the packaged app (and the phone app) use."""
+def yolo_input(frame, S=640):
+    """Letterbox a BGR frame into YOLO's S x S input (as it was trained)."""
+    h, w = frame.shape[:2]
+    s = min(S / w, S / h)
+    nw, nh = max(1, int(round(w * s))), max(1, int(round(h * s)))
+    px, py = (S - nw) // 2, (S - nh) // 2
+    canvas = np.full((S, S, 3), 114, np.uint8)
+    # INTER_LINEAR matches how YOLO was trained; INTER_AREA noticeably lowers its confidence
+    canvas[py:py + nh, px:px + nw] = cv2.resize(frame, (nw, nh), interpolation=cv2.INTER_LINEAR)
+    return cv2.dnn.blobFromImage(canvas, 1 / 255.0, (S, S), swapRB=True), (s, px, py)
 
-    def __init__(self, path, conf=0.4, size=640):
+
+def yolo_people(out, conf, geom):
+    """People (class 0) from YOLO's 84 x N output, back in frame pixels."""
+    s, px, py = geom
+    keep = np.where(out[4] >= conf)[0]
+    dets = [((out[0, i] - out[2, i] / 2 - px) / s, (out[1, i] - out[3, i] / 2 - py) / s,
+             (out[0, i] + out[2, i] / 2 - px) / s, (out[1, i] + out[3, i] / 2 - py) / s, float(out[4, i]))
+            for i in keep]
+    return nms(dets, 0.5, 0.9)
+
+
+class OrtPersonDetector:
+    """YOLO through ONNX Runtime. On Windows with the DirectML build it runs on
+    any graphics card (NVIDIA, AMD or Intel); otherwise on the CPU."""
+
+    def __init__(self, path, conf=0.4, gpu=True):
+        import onnxruntime as ort
+        self.conf = conf
+        available = ort.get_available_providers()
+        tries = []
+        if gpu and "DmlExecutionProvider" in available:
+            tries.append(("GPU", ["DmlExecutionProvider", "CPUExecutionProvider"]))
+        if gpu and "CUDAExecutionProvider" in available:
+            tries.append(("GPU", ["CUDAExecutionProvider", "CPUExecutionProvider"]))
+        tries.append(("CPU", ["CPUExecutionProvider"]))
+        last = None
+        for label, providers in tries:
+            try:
+                opts = ort.SessionOptions()
+                if providers[0] == "DmlExecutionProvider":      # DirectML's requirements
+                    opts.enable_mem_pattern = False
+                    opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+                self.sess = ort.InferenceSession(str(path), sess_options=opts, providers=providers)
+                self.input = self.sess.get_inputs()[0].name
+                self.sess.run(None, {self.input: np.zeros((1, 3, 640, 640), np.float32)})   # warm up / check
+                gpu_used = self.sess.get_providers()[0] != "CPUExecutionProvider"
+                self.name = f"YOLO yolo11n ({'graphics card' if gpu_used else 'CPU'})"
+                return
+            except Exception as e:      # driver problems etc.: try the next option
+                last = e
+                print(f"! {label} detector didn't start ({e}); trying the next option.", flush=True)
+        raise RuntimeError(f"ONNX Runtime couldn't start: {last}")
+
+    def detect(self, frame):
+        blob, geom = yolo_input(frame)
+        return yolo_people(self.sess.run(None, {self.input: blob})[0][0], self.conf, geom)
+
+
+class OnnxPersonDetector:
+    """The same YOLO model run by OpenCV's own DNN module (CPU)."""
+
+    def __init__(self, path, conf=0.4):
         self.net = cv2.dnn.readNetFromONNX(str(path))
-        self.conf, self.size = conf, size
+        self.conf = conf
         self.name = "YOLO yolo11n (OpenCV)"
 
     def detect(self, frame):
-        S = self.size
-        h, w = frame.shape[:2]
-        s = min(S / w, S / h)
-        nw, nh = max(1, int(round(w * s))), max(1, int(round(h * s)))
-        px, py = (S - nw) // 2, (S - nh) // 2
-        canvas = np.full((S, S, 3), 114, np.uint8)
-        # INTER_LINEAR matches how YOLO was trained; INTER_AREA noticeably lowers its confidence
-        canvas[py:py + nh, px:px + nw] = cv2.resize(frame, (nw, nh), interpolation=cv2.INTER_LINEAR)
-        self.net.setInput(cv2.dnn.blobFromImage(canvas, 1 / 255.0, (S, S), swapRB=True))
-        out = self.net.forward()[0]                 # 84 x N: cx, cy, w, h, then 80 class scores
-        keep = np.where(out[4] >= self.conf)[0]     # class 0 = person
-        dets = []
-        for i in keep:
-            cx, cy, bw, bh = out[0:4, i]
-            dets.append(((cx - bw / 2 - px) / s, (cy - bh / 2 - py) / s,
-                         (cx + bw / 2 - px) / s, (cy + bh / 2 - py) / s, float(out[4, i])))
-        return nms(dets, 0.5, 0.9)
+        blob, geom = yolo_input(frame)
+        self.net.setInput(blob)
+        return yolo_people(self.net.forward()[0], self.conf, geom)
 
 
 def build_detector(args):
@@ -363,10 +447,17 @@ def build_detector(args):
             return YoloPersonDetector(args.model, args.conf, args.imgsz, args.device, args.person_class)
         except ImportError:
             if det == "yolo":
-                print("! ultralytics is not installed - using the OpenCV version of YOLO instead.", flush=True)
+                print("! ultralytics is not installed - using the ONNX version of YOLO instead.", flush=True)
     model = resource("models", "yolo11n.onnx")
     if model.exists():
-        return OnnxPersonDetector(model, args.conf)          # the model file is fixed at 640
+        if det != "opencv":
+            try:
+                return OrtPersonDetector(model, args.conf, gpu=(args.device or "").lower() != "cpu")
+            except ImportError:
+                pass
+            except Exception as e:
+                print(f"! {e} - using OpenCV instead.", flush=True)
+        return OnnxPersonDetector(model, args.conf)
     print("! No YOLO available, so using OpenCV's HOG detector (less accurate).\n"
           "  For YOLO:  pip install ultralytics", flush=True)
     return HogPersonDetector(args.conf)
@@ -397,6 +488,7 @@ class Result:
     hud_rect: tuple | None = None
     hud_dot: tuple | None = None   # RGBA of the status dot
     alert: bool = False
+    marker: bool = False      # markers are drawn above people
 
     @property
     def u(self):
@@ -409,6 +501,9 @@ class Result:
             out.append(("outline", b.x1, b.y1, b.x2, b.y2, STYLE[b.kind]["width"] * u))
             if b.label_rect:
                 out.append(("fill", *b.label_rect))
+            if self.marker and b.kind != "motion":
+                top = min(b.y1, b.label_rect[1]) if b.label_rect else b.y1
+                out.append(("fill", *marker_rect((b.x1, b.y1, b.x2, b.y2), u, self.frame_w, top)))
         if self.hud_rect:
             out.append(("fill", *self.hud_rect))
         if self.show_region:
@@ -470,6 +565,10 @@ class TileSweep:
         self.enabled, self.per_check, self.size = enabled, per_check, size
         self.grid, self.shape, self.cursor = [], None, 0
 
+    def rounds(self):
+        """Checks needed to visit every tile once."""
+        return max(1, -(-len(self.grid) // self.per_check)) if self.enabled and self.grid else 1
+
     def next(self, w, h, all_of_them=False):
         if not self.enabled:
             return []
@@ -485,6 +584,67 @@ class TileSweep:
         out = [self.grid[(self.cursor + k) % len(self.grid)] for k in range(self.per_check)]
         self.cursor = (self.cursor + self.per_check) % len(self.grid)
         return out
+
+
+class AsyncFinder:
+    """Runs the person detector on its own thread, so capturing, following
+    boxes and drawing never wait for it. A result belongs to the frame it was
+    asked about; the watcher carries it forward to the current frame."""
+
+    def __init__(self, detector, sync=False):
+        self.detector, self.sync = detector, sync
+        self._job = self._result = None
+        self.seconds = 0.0                       # how long a detector job takes (average)
+        self._lock = threading.Lock()
+        self._wake = threading.Event()
+        self._stop = False
+        if not sync:
+            threading.Thread(target=self._loop, name="person-detector", daemon=True).start()
+
+    def busy(self):
+        with self._lock:
+            return self._job is not None
+
+    def submit(self, roi, motion, crops, tiles, tag):
+        job = (roi.copy(), list(motion), crops, list(tiles), tag)
+        if self.sync:
+            self._result = (self._run(job), job[0], tag)
+            return
+        with self._lock:
+            self._job = job
+        self._wake.set()
+
+    def poll(self):
+        with self._lock:
+            r, self._result = self._result, None
+        return r
+
+    def close(self):
+        self._stop = True
+        self._wake.set()
+
+    def _run(self, job):
+        t0 = time.perf_counter()
+        try:
+            return find_people(self.detector, job[0], job[1], job[2], job[3])
+        except Exception:
+            traceback.print_exc()
+            return []
+        finally:
+            took = time.perf_counter() - t0
+            self.seconds = took if self.seconds == 0 else 0.8 * self.seconds + 0.2 * took
+
+    def _loop(self):
+        while not self._stop:
+            self._wake.wait(0.5)
+            self._wake.clear()
+            with self._lock:
+                job = self._job
+            if job is None:
+                continue
+            dets = self._run(job)
+            with self._lock:
+                self._result, self._job = (dets, job[0], job[4]), None
 
 
 class BoxFollower:
@@ -508,27 +668,35 @@ class BoxFollower:
         same = self.cur is not None and self.cur.shape == gray.shape
         self.prev, self.cur, self.s = (self.cur if same else None), gray, s
 
-    def follow(self, box):
+    def carry(self, det, gray0, s0):
+        """Move a detection made on an earlier frame (gray0) to where it is now."""
+        if gray0 is None or self.cur is None or gray0 is self.cur or s0 != self.s or gray0.shape != self.cur.shape:
+            return det
+        box, ok = self.follow(det, prev=gray0, levels=4)
+        return (*box, det[4]) if ok else det
+
+    def follow(self, box, prev=None, levels=3):
         """Return (moved box, ok) in full-size pixels."""
-        if self.prev is None:
+        prev = self.prev if prev is None else prev
+        if prev is None:
             return box, False
         s = self.s
         x1, y1, x2, y2 = (v * s for v in box[:4])
         bw, bh = x2 - x1, y2 - y1
-        H, W = self.prev.shape
+        H, W = prev.shape
         # the middle of the box: mostly person, little background
         ix1, iy1 = int(max(0, x1 + 0.15 * bw)), int(max(0, y1 + 0.08 * bh))
         ix2, iy2 = int(min(W, x2 - 0.15 * bw)), int(min(H, y2 - 0.08 * bh))
         if ix2 - ix1 < 4 or iy2 - iy1 < 4:
             return box, False
-        pts = cv2.goodFeaturesToTrack(self.prev[iy1:iy2, ix1:ix2], 40, 0.01,
+        pts = cv2.goodFeaturesToTrack(prev[iy1:iy2, ix1:ix2], 40, 0.01,
                                       max(2.0, min(bw, bh) / 12), blockSize=3)
         if pts is None or len(pts) < 5:
             return box, False
         pts = (pts + np.float32([ix1, iy1])).astype(np.float32)
-        lk = {"winSize": (15, 15), "maxLevel": 3}
-        nxt, st, _ = cv2.calcOpticalFlowPyrLK(self.prev, self.cur, pts, None, **lk)
-        back, st2, _ = cv2.calcOpticalFlowPyrLK(self.cur, self.prev, nxt, None, **lk)
+        lk = {"winSize": (15, 15), "maxLevel": levels}
+        nxt, st, _ = cv2.calcOpticalFlowPyrLK(prev, self.cur, pts, None, **lk)
+        back, st2, _ = cv2.calcOpticalFlowPyrLK(self.cur, prev, nxt, None, **lk)
         ok = (st.ravel() == 1) & (st2.ravel() == 1) & (np.linalg.norm(pts - back, axis=2).ravel() < 1.0)
         if ok.sum() < 4:
             return box, False
@@ -560,12 +728,27 @@ class Step:
 # --------------------------------------------------------------------------
 # Normal mode: the screen itself is still, things on it move
 # --------------------------------------------------------------------------
+def covered_by(tiles, frame_h):
+    """Did a detector pass look closely enough at this box to have found the
+    person? (The whole-picture pass is enough for people who aren't small.)"""
+    def check(b):
+        if b[3] - b[1] >= 0.08 * frame_h:
+            return True
+        cx, cy = (b[0] + b[2]) / 2, (b[1] + b[3]) / 2
+        return any(x1 <= cx < x2 and y1 <= cy < y2 for x1, y1, x2, y2 in tiles)
+    return check
+
+
+def same_person(a, b):
+    return iou(a, b) > 0.35 or intersection(a, b) / max(1.0, min(area(a), area(b))) > 0.7
+
+
 class Person:
     """Normal mode: one person box, kept on them by the BoxFollower."""
 
     def __init__(self, det, now):
         self.box = tuple(float(v) for v in det[:4])
-        self.conf, self.seen, self.lost = det[4], now, 0
+        self.conf, self.seen, self.lost, self.missed = det[4], now, 0, 0
 
 
 class ClassicWatcher:
@@ -574,8 +757,19 @@ class ClassicWatcher:
         self.motion = MotionDetector(args.sensitivity, args.min_area)
         self.follower = BoxFollower()
         self.tiles = TileSweep(args.small_people)
+        self.finder = AsyncFinder(detector, sync=args.sync_detect)
         self.show_still = args.show_still
+        self.gen = 0
         self.reset()
+
+    def close(self):
+        self.finder.close()
+
+    def _keep(self):
+        """Seconds a box may go without a fresh detection: --keep, or long enough
+        for 'Find small people' to come back round to its tile."""
+        sweep = self.tiles.rounds() * max(self.finder.seconds, self.args.detect_every)
+        return max(self.args.keep, 1.0, 1.5 * sweep if self.tiles.enabled else 0)
 
     def reset(self):
         self.motion.reset()
@@ -583,6 +777,17 @@ class ClassicWatcher:
         self.people = []
         self.last_det = -1e9
         self.was_moving = False
+        self.gen += 1                    # results still on their way are for the old picture
+
+    def _take(self, out, now):
+        r = self.finder.poll()
+        if r is None:
+            return
+        dets, snap, (t0, gray0, s0, gen, tiles, fh) = r
+        if gen != self.gen:
+            return
+        out.detections = (snap, dets)
+        self._match([self.follower.carry(d, gray0, s0) for d in dets], now, covered_by(tiles, fh))
 
     def step(self, roi, now, ignore=()):
         a = self.args
@@ -605,19 +810,24 @@ class ClassicWatcher:
             want = now - self.last_det >= 1.0
         else:
             want = self.show_still and now - self.last_det >= 3.0
-        if want:
-            found = find_people(self.detector, roi, motion, a.crops, self.tiles.next(w, h))
-            out.detections = found
+        self._take(out, now)
+        if want and not self.finder.busy():
+            tiles = self.tiles.next(w, h)
+            self.finder.submit(roi, motion, a.crops, tiles, (now, self.follower.cur, self.follower.s, self.gen,
+                                                             tiles, h))
             self.last_det = now
-            self._match(found, now)
+            self._take(out, now)            # already there when detection runs inline (tests)
 
         # Drop people not confirmed for a while, or that the follower lost track of.
+        keep = self._keep()
         self.people = [p for p in self.people
-                       if now - p.seen <= a.keep and (p.lost < 6 or now - p.seen <= a.hold)]
+                       if now - p.seen <= keep and p.missed < 3 and (p.lost < 6 or now - p.seen <= a.hold)]
 
         # Moving = a person box that overlaps motion.
         n_moving = 0
         for p in self.people:
+            if p.missed >= 2:
+                continue                          # not seen on the last two looks: don't draw it
             moving = any(intersection(p.box, m) / max(1, min(area(p.box), area(m))) >= 0.3 for m in motion)
             n_moving += moving
             out.people.append((tuple(int(round(v)) for v in p.box), p.conf, "moving" if moving else "still"))
@@ -625,7 +835,7 @@ class ClassicWatcher:
         self.was_moving = n_moving > 0
         return out
 
-    def _match(self, found, now):
+    def _match(self, found, now, covered=lambda b: True):
         pairs = sorted(((iou(p.box, d), pi, di) for pi, p in enumerate(self.people)
                         for di, d in enumerate(found) if iou(p.box, d) >= 0.2), reverse=True)
         used_p, used_d = set(), set()
@@ -634,8 +844,15 @@ class ClassicWatcher:
                 used_p.add(pi)
                 used_d.add(di)
                 p, d = self.people[pi], found[di]
-                p.box, p.conf, p.seen, p.lost = tuple(float(v) for v in d[:4]), d[4], now, 0
+                p.box, p.conf, p.seen, p.lost, p.missed = tuple(float(v) for v in d[:4]), d[4], now, 0, 0
+        for pi, p in enumerate(self.people):
+            if pi not in used_p and covered(p.box):
+                p.missed += 1                     # the detector looked here and didn't see them
         self.people += [Person(d, now) for di, d in enumerate(found) if di not in used_d]
+        # A box that drifted onto someone already found again is a leftover: drop it.
+        fresh = [p for p in self.people if p.missed == 0]
+        self.people = [p for p in self.people
+                       if p.missed == 0 or not any(same_person(p.box, f.box) for f in fresh)]
 
 
 # --------------------------------------------------------------------------
@@ -841,10 +1058,33 @@ class GameWatcher:
         self.camera = CameraMotion(max(args.sensitivity, 30), max(args.min_area, 0.0008))
         self.follower = BoxFollower()
         self.tiles = TileSweep(args.small_people)
+        self.finder = AsyncFinder(detector, sync=args.sync_detect)
         self.show_still = args.show_still
+        self.gen = 0
         self.reset()
 
+    def close(self):
+        self.finder.close()
+
+    def _keep(self):
+        """Seconds a box may go without a fresh detection: --keep, or long enough
+        for 'Find small people' to come back round to its tile."""
+        sweep = self.tiles.rounds() * max(self.finder.seconds, self.args.detect_every)
+        return max(self.args.keep, 1.0, 1.5 * sweep if self.tiles.enabled else 0)
+
+    def _take(self, out, now):
+        r = self.finder.poll()
+        if r is None:
+            return
+        dets, snap, (t0, gray0, s0, gen, tiles, fh) = r
+        if gen != self.gen:
+            return
+        out.detections = (snap, dets)
+        moved = [self.follower.carry(d, gray0, s0) for d in dets]
+        self._match([d for d in moved if self.camera.hud_share(d) < 0.5], now, covered_by(tiles, fh))
+
     def reset(self):
+        self.gen = getattr(self, "gen", 0) + 1
         self.camera.reset()
         self.follower.reset()
         self.tracks = []
@@ -869,6 +1109,7 @@ class GameWatcher:
             out.status = "camera turning" if shift > 0.004 * roi.shape[1] else "camera steady"
         elif self.started:
             self.tracks = []                           # lost the camera (big flick, cut-scene): start fresh
+            self.gen += 1
             out.status = "camera lost"
         self.started = True
 
@@ -878,20 +1119,22 @@ class GameWatcher:
             vis, ok = self.follower.follow(t.vis)
             t.vis, t.lost = (vis, 0) if ok else (t.shown(now), t.lost + 1)
 
-        if now - self.last_det >= a.detect_every:
+        self._take(out, now)
+        if now - self.last_det >= a.detect_every and not self.finder.busy():
             h, w = roi.shape[:2]
-            dets = [d for d in find_people(self.detector, roi, motion, a.crops, self.tiles.next(w, h))
-                    if self.camera.hud_share(d) < 0.5]
-            out.detections = dets
-            self._match(dets, now)
+            tiles = self.tiles.next(w, h)
+            self.finder.submit(roi, motion, a.crops, tiles, (now, self.follower.cur, self.follower.s, self.gen,
+                                                             tiles, h))
             self.last_det = now
+            self._take(out, now)            # already there when detection runs inline (tests)
 
         # Keep people up to --keep seconds after the detector last saw them, as long
         # as the follower still has them; without the follower, only briefly.
-        self.tracks = [t for t in self.tracks if now - t.seen <= max(a.keep, 1.0)]
+        keep = self._keep()
+        self.tracks = [t for t in self.tracks if now - t.seen <= keep and t.missed < 4]
         for t in self.tracks:
-            if t.locked or (t.missed > 1 and t.lost > 5):
-                continue                               # your own character / HUD portrait, or lost
+            if t.locked or t.missed >= 2:
+                continue                               # your own character / HUD portrait, or not seen lately
             moving = t.moving or now < t.moving_until
             out.people.append((tuple(int(round(v)) for v in t.vis), t.conf,
                                "moving" if moving else "still"))
@@ -900,7 +1143,7 @@ class GameWatcher:
             t.announced = moving
         return out
 
-    def _match(self, dets, now):
+    def _match(self, dets, now, covered=lambda b: True):
         pairs = []
         for ti, t in enumerate(self.tracks):
             shown = t.shown(now)
@@ -924,9 +1167,13 @@ class GameWatcher:
                 self._update(self.tracks[ti], dets[di], now)
                 self.tracks[ti].vis, self.tracks[ti].lost = tuple(float(v) for v in dets[di][:4]), 0
         for ti, t in enumerate(self.tracks):
-            if ti not in used_t:
-                t.missed += 1
+            if ti not in used_t and covered(t.vis):
+                t.missed += 1                     # the detector looked here and didn't see them
         self.tracks += [Track(d, now) for di, d in enumerate(dets) if di not in used_d]
+        # A box that drifted onto someone already found again is a leftover: drop it.
+        fresh = [t for t in self.tracks if t.missed == 0]
+        self.tracks = [t for t in self.tracks
+                       if t.missed == 0 or not any(same_person(t.vis, f.vis) for f in fresh)]
 
     def _update(self, t, d, now):
         dt = max(1e-3, now - t.seen)
@@ -999,6 +1246,7 @@ class Worker(QObject):
         self.paused = False
         self.show_motion = (args.show_motion or not args.game) and not args.hide_motion
         self.show_still = args.show_still
+        self.marker_on = bool(args.marker)
         self.overlay_captured = True        # set False when the overlay is hidden from capture
 
     def stop(self):
@@ -1006,6 +1254,7 @@ class Worker(QObject):
 
     @Slot()
     def run(self):
+        self.watcher = None
         try:
             self._loop()
         except Exception as e:  # keep the overlay alive and say what went wrong
@@ -1015,6 +1264,8 @@ class Worker(QObject):
             self._hud(r, f"Error: {e}  (details in the terminal)", (255, 80, 80, 255))
             self.result.emit(r)
         finally:
+            if self.watcher is not None:
+                self.watcher.close()
             QThread.currentThread().quit()
 
     # -- helpers ------------------------------------------------------------
@@ -1092,7 +1343,7 @@ class Worker(QObject):
             detector = build_detector(a)
             print(f"Person detector: {detector.name}" + ("  (game mode)" if a.game else ""), flush=True)
 
-            watcher = (GameWatcher if a.game else ClassicWatcher)(a, detector)
+            watcher = self.watcher = (GameWatcher if a.game else ClassicWatcher)(a, detector)
             last_event = last_collect = -1e9
             alert_until = 0.0
             warned_collect = False
@@ -1138,7 +1389,7 @@ class Worker(QObject):
                         print("! The overlay shows up in captured frames on this system. For clean training "
                               "images, hide it while collecting (tray icon > Hide overlay).", flush=True)
                         warned_collect = True
-                    self._collect(roi, step.detections)
+                    self._collect(*step.detections)
                     last_collect = now
 
                 n_moving = sum(1 for _, _, st in step.people if st == "moving")
@@ -1152,7 +1403,7 @@ class Worker(QObject):
                     self.alert.emit(msg)
 
                 # Build what the overlay should draw, in monitor pixels.
-                r = Result(fw, fh, region, show_region=not full, alert=now < alert_until)
+                r = Result(fw, fh, region, show_region=not full, alert=now < alert_until, marker=self.marker_on)
                 u = r.u
                 for box, conf, state in step.people:
                     if state == "still" and not self.show_still:
@@ -1202,6 +1453,19 @@ class Overlay(QWidget):
                 self.setAttribute(getattr(Qt.WidgetAttribute, attr))
         self.setGeometry(screen.geometry())
         self.res = None
+        self.show_boxes = True
+        self.marker = None           # QImage drawn above each person, or None
+
+    def set_marker(self, spec):
+        """'builtin', a picture file, or None. Returns False if the picture couldn't be read."""
+        rgba_img = load_marker(spec)
+        if rgba_img is None:
+            self.marker = None
+            return not spec
+        h, w = rgba_img.shape[:2]
+        self.marker = QImage(rgba_img.data, w, h, 4 * w, QImage.Format.Format_RGBA8888).copy()
+        self.update()
+        return True
 
     @Slot(object)
     def show_result(self, res):
@@ -1232,6 +1496,8 @@ class Overlay(QWidget):
         label_font.setPixelSize(max(8, round(LABEL_PX * u)))
         label_font.setBold(True)
         for b in r.boxes:
+            if not self.show_boxes:
+                continue
             st = STYLE[b.kind]
             pen = QPen(rgba(st["rgba"]), st["width"] * u)
             if st["dash"]:
@@ -1249,6 +1515,18 @@ class Overlay(QWidget):
                 p.setFont(label_font)
                 p.drawText(rect.adjusted(4 * u, 0, -2 * u, 0),
                            Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, b.label)
+
+        if self.marker is not None:                 # markers last, so nothing covers them
+            iw, ih = self.marker.width(), self.marker.height()
+            for b in r.boxes:
+                if b.kind == "motion":
+                    continue
+                top = min(b.y1, b.label_rect[1]) if (self.show_boxes and b.label_rect) else b.y1
+                mx1, my1, mx2, my2 = marker_rect((b.x1, b.y1, b.x2, b.y2), u, r.frame_w, top)
+                k = min((mx2 - mx1) / iw, (my2 - my1) / ih)              # keep its shape
+                p.setOpacity(1.0 if b.kind == "moving" else 0.7)
+                p.drawImage(QRectF((mx1 + mx2) / 2 - iw * k / 2, my2 - ih * k, iw * k, ih * k), self.marker)
+            p.setOpacity(1.0)
 
         if r.hud_rect:
             hx1, hy1, hx2, hy2 = r.hud_rect
@@ -1390,6 +1668,28 @@ class SettingsForm(QWidget):
         lay.addWidget(self._group("Mode", [self.normal, self.game]))
         lay.addWidget(self._group("Area", [self.whole, self.pick]))
 
+        self.boxes = QCheckBox("Draw boxes around people")
+        self.boxes.setChecked(self._b("boxes", True))
+        self.marker_on = QCheckBox("Show a marker above each person's head")
+        self.marker_on.setChecked(self._b("marker", False))
+        self.marker_path = str(self.store.value("marker_path", "") or "")
+        if self.marker_path and not Path(self.marker_path).exists():
+            self.marker_path = ""
+        self.marker_name = QLabel()
+        self.marker_name.setStyleSheet("color: gray")
+        choose = QPushButton("Choose image…")
+        builtin = QPushButton("Built-in arrow")
+        choose.clicked.connect(self._choose_marker)
+        builtin.clicked.connect(lambda: self._set_marker_path(""))
+        pick_row = QWidget()
+        row = QHBoxLayout(pick_row)
+        row.setContentsMargins(22, 0, 0, 0)
+        row.addWidget(self.marker_name, 1)
+        row.addWidget(choose)
+        row.addWidget(builtin)
+        self._set_marker_path(self.marker_path)
+        lay.addWidget(self._group("Look", [self.boxes, self.marker_on, pick_row]))
+
         self.small = QCheckBox("Find small people (zooms in on parts of the screen - slower)")
         self.still = QCheckBox("Also box people standing still")
         self.motion = QCheckBox("Show plain motion boxes (normal mode)")
@@ -1403,6 +1703,20 @@ class SettingsForm(QWidget):
         lay.addWidget(self._group("Options", [self.small, self.still, self.motion, self.beep, self.notify, self.snap]))
 
         lay.setContentsMargins(0, 0, 0, 0)
+
+    def _choose_marker(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Choose a marker image", str(Path.home()),
+                                              "Images (*.png *.jpg *.jpeg *.bmp *.gif *.webp)")
+        if path:
+            if load_marker(path) is None:
+                QMessageBox.warning(self, "Motion Overlay", "That picture couldn't be read.")
+                return
+            self._set_marker_path(path)
+            self.marker_on.setChecked(True)
+
+    def _set_marker_path(self, path):
+        self.marker_path = path
+        self.marker_name.setText(f"Marker: {Path(path).name}" if path else "Marker: built-in arrow")
 
     def _b(self, key, default):
         return str(self.store.value(key, default)).lower() in ("true", "1")
@@ -1419,6 +1733,11 @@ class SettingsForm(QWidget):
         args.monitor = int(self.monitor.currentData())
         args.game = self.game.isChecked()
         args.select_region = self.pick.isChecked()
+        args.no_boxes = not self.boxes.isChecked()
+        args.marker = (self.marker_path or "builtin") if self.marker_on.isChecked() else None
+        self.store.setValue("boxes", self.boxes.isChecked())
+        self.store.setValue("marker", self.marker_on.isChecked())
+        self.store.setValue("marker_path", self.marker_path)
         args.small_people = self.small.isChecked()
         args.show_still = self.still.isChecked()
         args.hide_motion = not self.motion.isChecked()
@@ -1457,6 +1776,10 @@ class Running:
                       f"To reuse it next time: --region {x1},{y1},{x2 - x1},{y2 - y1}", flush=True)
 
         self.overlay = Overlay(screen)
+        self.overlay.show_boxes = not args.no_boxes
+        if not self.overlay.set_marker(args.marker):
+            print(f"! Couldn't read the marker image {args.marker} - using the built-in arrow.", flush=True)
+            self.overlay.set_marker("builtin")
         self.overlay.show()
         hidden = exclude_from_capture(self.overlay)
         if hidden:
@@ -1507,10 +1830,12 @@ class ControlWindow(QWidget):
         self.start.setDefault(True)
         self.pause = QPushButton("Pause")
         self.pause.setCheckable(True)
-        self.hide_btn = QPushButton("Hide boxes")
-        self.hide_btn.setCheckable(True)
+        self.boxes_btn = QPushButton("Boxes: on")
+        self.boxes_btn.setCheckable(True)
+        self.marker_btn = QPushButton("Marker: off")
+        self.marker_btn.setCheckable(True)
         quit_btn = QPushButton("Quit")
-        for w in (self.start, self.pause, self.hide_btn):
+        for w in (self.start, self.pause, self.boxes_btn, self.marker_btn):
             row.addWidget(w)
         row.addStretch(1)
         row.addWidget(quit_btn)
@@ -1523,7 +1848,8 @@ class ControlWindow(QWidget):
 
         self.start.clicked.connect(self.toggle)
         self.pause.toggled.connect(self._pause)
-        self.hide_btn.toggled.connect(self._hide)
+        self.boxes_btn.toggled.connect(self._boxes)
+        self.marker_btn.toggled.connect(self._marker)
         quit_btn.clicked.connect(self.close)
         self.tray = self._make_tray()
         self._last_status = 0.0
@@ -1575,6 +1901,10 @@ class ControlWindow(QWidget):
             self.status.setText(f"Couldn't start: {e}")
             return
         self.run.worker.result.connect(self._show_status)
+        self.boxes_btn.setChecked(not self.args.no_boxes)
+        self.marker_btn.setChecked(bool(self.args.marker))
+        self._boxes(self.boxes_btn.isChecked())
+        self._marker(self.marker_btn.isChecked())
         self._set_running(True)
 
     def stop(self):
@@ -1582,7 +1912,6 @@ class ControlWindow(QWidget):
             self.run.stop()
             self.run = None
         self.pause.setChecked(False)
-        self.hide_btn.setChecked(False)
         self._set_running(False)
         self.status.setText("Stopped. Change settings if you like and press Start.")
 
@@ -1590,7 +1919,8 @@ class ControlWindow(QWidget):
         self.form.setEnabled(not on)
         self.start.setText("Stop" if on else "Start")
         self.pause.setEnabled(on)
-        self.hide_btn.setEnabled(on)
+        self.boxes_btn.setEnabled(on)
+        self.marker_btn.setEnabled(on)
         self.setWindowTitle("Motion Overlay - running" if on else "Motion Overlay")
         if self.tray:
             self.tray_toggle.setText("Stop" if on else "Start")
@@ -1601,10 +1931,17 @@ class ControlWindow(QWidget):
             self.run.worker.paused = on
         self.pause.setText("Resume" if on else "Pause")
 
-    def _hide(self, on):
+    def _boxes(self, on):
+        self.boxes_btn.setText("Boxes: on" if on else "Boxes: off")
         if self.run:
-            self.run.overlay.setVisible(not on)
-        self.hide_btn.setText("Show boxes" if on else "Hide boxes")
+            self.run.overlay.show_boxes = on
+            self.run.overlay.update()
+
+    def _marker(self, on):
+        self.marker_btn.setText("Marker: on" if on else "Marker: off")
+        if self.run:
+            self.run.overlay.set_marker((self.form.marker_path or "builtin") if on else None)
+            self.run.worker.marker_on = on
 
     def _notify(self, msg):
         if self.tray:
@@ -1679,6 +2016,7 @@ def self_test():
     det = build_detector(parse_args([]))
     test = np.full((720, 1280, 3), 90, np.uint8)
     det.detect(test)
+    assert load_marker("builtin") is not None
     print(f"SELF-TEST OK: {det.name}, screen {frame.shape[1]}x{frame.shape[0]}", flush=True)
     return 0
 
@@ -1731,6 +2069,11 @@ def make_tray(app, worker, overlay, args):
 
     toggle("Pause", False, lambda v: setattr(worker, "paused", v))
     toggle("Hide overlay", False, lambda v: overlay.setVisible(not v))
+
+    def set_boxes(v):
+        overlay.show_boxes = v
+        overlay.update()
+    toggle("Show boxes", not args.no_boxes, set_boxes)
     menu.addSeparator()
     toggle("Show motion boxes", worker.show_motion, lambda v: setattr(worker, "show_motion", v))
     toggle("Show people standing still", worker.show_still, lambda v: setattr(worker, "show_still", v))
@@ -1759,8 +2102,9 @@ def parse_args(argv=None):
 
     g = ap.add_argument_group("person detector")
     g.add_argument("--detector", default="auto",
-                   help="'auto' (YOLO through PyTorch if installed, else through OpenCV), 'yolo', 'onnx' "
-                        "(YOLO through OpenCV, no PyTorch), 'hog' (built into OpenCV), or path to your own .py")
+                   help="'auto' (YOLO through PyTorch if installed, else ONNX Runtime on the graphics card or CPU), "
+                        "'yolo', 'onnx' (ONNX Runtime, no PyTorch), 'opencv' (OpenCV's DNN), 'hog', "
+                        "or path to your own .py")
     g.add_argument("--model", default="yolo11n.pt", help="YOLO weights (downloaded on first run)")
     g.add_argument("--person-class", type=int, default=0, help="class id of 'person' in the YOLO model")
     g.add_argument("--conf", type=float, default=0.40, help="minimum person confidence, 0-1")
@@ -1784,6 +2128,9 @@ def parse_args(argv=None):
                    help="game mode: how fast someone must move to count, in body heights per second")
 
     g = ap.add_argument_group("display and alerts")
+    g.add_argument("--no-boxes", action="store_true", help="don't draw boxes around people (use with --marker)")
+    g.add_argument("--marker", nargs="?", const="builtin", metavar="IMAGE",
+                   help="draw a marker above each person's head: a picture file, or nothing for the built-in arrow")
     g.add_argument("--hide-motion", action="store_true", help="don't draw plain motion boxes")
     g.add_argument("--show-motion", action="store_true", help="draw plain motion boxes in game mode too")
     g.add_argument("--show-still", action="store_true", help="also box people who aren't moving")
@@ -1798,6 +2145,7 @@ def parse_args(argv=None):
     g.add_argument("--collect-every", type=float, default=2.0, help="seconds between saved frames")
     g.add_argument("--stop-after", type=float, help=argparse.SUPPRESS)   # for testing
     g.add_argument("--self-test", action="store_true", help=argparse.SUPPRESS)
+    g.add_argument("--sync-detect", action="store_true", help=argparse.SUPPRESS)   # tests: detector inline
     g.add_argument("--settings", action="store_true", help="open the settings window first")
     return ap.parse_args(argv)
 
@@ -1817,8 +2165,8 @@ def main(argv=None):
         return 0
 
     det = args.detector.lower()
-    if det not in ("auto", "yolo", "onnx", "hog") and not det.endswith(".py"):
-        print("--detector should be auto, yolo, onnx, hog, or the path to your own .py file")
+    if det not in ("auto", "yolo", "onnx", "opencv", "hog") and not det.endswith(".py"):
+        print("--detector should be auto, yolo, onnx, opencv, hog, or the path to your own .py file")
         return 2
 
     if args.region:
