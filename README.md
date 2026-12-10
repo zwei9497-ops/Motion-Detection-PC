@@ -162,6 +162,7 @@ The overlay handles motion, crops, moving vs. still, drawing and alerts around w
 ## If something's off
 
 - **Slow, or boxes trail behind people:** use `--device 0` if you have an NVIDIA GPU, watch a smaller `--region`, or add `--no-crops`. The status bar shows frames per second. Game mode works best at 10 or more. If the CPU is busy, a lower `--fps` leaves more for the game.
+- **Full-screen games:** set the game's display mode to borderless ("windowed, no border") or windowed. In exclusive full screen, Windows may refuse to share the picture or hand back a black one, and nothing can be drawn over it. If the screen can't be captured for a moment (a game starting, a resolution change, the lock screen), the overlay says so and keeps retrying.
 - **Too many yellow boxes** (clocks, blinking cursors, video noise): raise `--sensitivity` to 40 or `--min-area` to 0.002, or use `--hide-motion`.
 - **People missed:** lower `--conf` to 0.3, or try `--model yolo11s.pt` or `--imgsz 960`.
 - **Boxes in the wrong place with several monitors:** pass `--monitor` explicitly. Mixed display scaling across monitors is the usual cause.

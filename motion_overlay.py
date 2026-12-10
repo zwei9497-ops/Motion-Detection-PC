@@ -1360,6 +1360,38 @@ def grab(sct, mon):
     return np.ascontiguousarray(img[:, :, :3])      # BGR
 
 
+class Screen:
+    """The monitor being captured. It can be reopened when capturing fails (a
+    full-screen game starting, a resolution change, the lock screen or a
+    Windows permission prompt) or the monitor's size changes."""
+
+    def __init__(self, index):
+        self.index, self.sct, self.mon = index, None, None
+        self.open()
+
+    def open(self):
+        self.close()
+        self.sct = open_screen()
+        mons = self.sct.monitors
+        self.mon = mons[self.index] if 0 < self.index < len(mons) else mons[1 if len(mons) > 1 else 0]
+
+    def close(self):
+        if self.sct is not None:
+            try:
+                self.sct.close()
+            except Exception:
+                pass
+        self.sct = None
+
+    def grab(self):
+        if self.sct is None:
+            self.open()
+        return grab(self.sct, self.mon)
+
+    def size(self):
+        return (self.mon["width"], self.mon["height"]) if self.mon else (1920, 1080)
+
+
 class Worker(QObject):
     result = Signal(object)
     alert = Signal(str)
@@ -1377,6 +1409,8 @@ class Worker(QObject):
         self.overlay_captured = True        # set False when the overlay is hidden from capture
         self.timing = {}                    # ms per frame: capture, tracking, frame (for the status line)
         self.detector_name = ""
+        self.screen_changed = False         # set by the window side when the monitor's size changes
+        self.capture_lost = False
 
     def stop(self):
         self.running = False
@@ -1456,122 +1490,186 @@ class Worker(QObject):
         (root / "labels" / f"{stem}.txt").write_text("\n".join(lines) + ("\n" if lines else ""))
 
     # -- main loop ----------------------------------------------------------
+    def _wait_for_screen(self, screen, error, region=None):
+        """Capturing failed: say so (once in the log, and on the overlay), wait a
+        moment and reopen the capture. The caller tries again."""
+        if not self.capture_lost:
+            print(f"! Screen capture failed ({error}). A full-screen game starting, a resolution "
+                  "change or the lock screen can do this. Retrying.", flush=True)
+            self.capture_lost = True
+        fw, fh = getattr(self, "_size", screen.size())
+        r = Result(fw, fh, region or (0, 0, fw, fh))
+        self._hud(r, "Can't see the screen right now (full-screen game starting, or the lock screen?) - "
+                     "retrying…", (255, 200, 0, 255))
+        self.result.emit(r)
+        for _ in range(5):
+            if not self.running:
+                return
+            time.sleep(0.2)
+        try:
+            screen.open()
+        except Exception:
+            screen.close()
+
+    def _grab(self, screen, region=None):
+        """One frame, or None if the screen can't be captured right now."""
+        if self.screen_changed:
+            self.screen_changed = False
+            try:
+                screen.open()                   # read the monitor's new size
+            except Exception:
+                screen.close()
+        try:
+            frame = screen.grab()
+        except Exception as e:                  # mss.exception.ScreenShotError and the like
+            self._wait_for_screen(screen, e, region)
+            return None
+        if self.capture_lost:
+            print("Screen capture is working again.", flush=True)
+            self.capture_lost = False
+        return frame
+
     def _loop(self):
+        screen = Screen(self.args.monitor)
+        try:
+            self._run(screen)
+        finally:
+            screen.close()
+
+    def _run(self, screen):
         a = self.args
-        with open_screen() as sct:
-            mon = sct.monitors[a.monitor]
-            frame = grab(sct, mon)
-            fh, fw = frame.shape[:2]
-            self._size = (fw, fh)
-            region = self._region(fw, fh)
-            full = region == (0, 0, fw, fh)
+        frame = None
+        while frame is None:
+            if not self.running:
+                return
+            frame = self._grab(screen)
+        fh, fw = frame.shape[:2]
+        self._size = (fw, fh)
+        region = self._region(fw, fh)
+        full = region == (0, 0, fw, fh)
 
-            r = Result(fw, fh, region, show_region=not full)
-            self._hud(r, "Loading person detector…", (255, 200, 0, 255))
-            self.result.emit(r)
-            detector = build_detector(a)
-            print(f"Person detector: {detector.name}" + ("  (game mode)" if a.game else ""), flush=True)
-            self.detector_name = detector.name
-            hud_fps, hud_at = 0.0, -1e9
+        r = Result(fw, fh, region, show_region=not full)
+        self._hud(r, "Loading person detector…", (255, 200, 0, 255))
+        self.result.emit(r)
+        detector = build_detector(a)
+        print(f"Person detector: {detector.name}" + ("  (game mode)" if a.game else ""), flush=True)
+        self.detector_name = detector.name
+        hud_fps, hud_at = 0.0, -1e9
 
-            watcher = self.watcher = (GameWatcher if a.game else ClassicWatcher)(a, detector)
-            last_event = last_collect = -1e9
-            alert_until = 0.0
-            warned_collect = False
-            drawn = deque(maxlen=12)         # (time, shapes) of recent results
-            fps, t_prev = 0.0, time.perf_counter()
+        watcher = self.watcher = (GameWatcher if a.game else ClassicWatcher)(a, detector)
+        last_event = last_collect = -1e9
+        alert_until = 0.0
+        warned_collect = False
+        drawn = deque(maxlen=12)         # (time, shapes) of recent results
+        fps, t_prev = 0.0, time.perf_counter()
+        paused_shown = False
+        black_since, warned_black = None, False
+
+        while self.running:
+            t0 = time.perf_counter()
+            if self.paused:
+                if not paused_shown:
+                    r = Result(fw, fh, region, show_region=not full)
+                    self._hud(r, "Paused", (160, 160, 160, 255))
+                    self.result.emit(r)
+                    drawn.append((time.monotonic(), r.shapes()))
+                    paused_shown = True
+                watcher.reset()
+                time.sleep(0.2)
+                continue
             paused_shown = False
 
-            while self.running:
-                t0 = time.perf_counter()
-                if self.paused:
-                    if not paused_shown:
-                        r = Result(fw, fh, region, show_region=not full)
-                        self._hud(r, "Paused", (160, 160, 160, 255))
-                        self.result.emit(r)
-                        drawn.append((time.monotonic(), r.shapes()))
-                        paused_shown = True
-                    watcher.reset()
-                    time.sleep(0.2)
+            frame = self._grab(screen, region)
+            if frame is None:
+                watcher.reset()
+                continue
+            t_cap = time.perf_counter()
+            # Some full-screen games can't be captured and come back all black.
+            if frame[::16, ::16].max() < 8:
+                black_since = time.monotonic() if black_since is None else black_since
+                if time.monotonic() - black_since > 3 and not warned_black:
+                    print("! The screen capture is all black. If a game is running in exclusive "
+                          "full screen, set it to borderless or windowed.", flush=True)
+                    warned_black = True
+            else:
+                black_since = None
+            if frame.shape[:2] != (fh, fw):        # resolution changed
+                fh, fw = frame.shape[:2]
+                self._size = (fw, fh)
+                region = self._region(fw, fh)
+                full = region == (0, 0, fw, fh)
+                watcher.reset()
+            rx1, ry1, rx2, ry2 = region
+            roi = frame[ry1:ry2, rx1:rx2]
+            now = time.monotonic()
+
+            # Ignore whatever the overlay drew recently (if it shows up in the capture at all).
+            recent = [s for i, (t, shapes) in enumerate(drawn)
+                      if now - t < 0.7 or i >= len(drawn) - 3 for s in shapes] if self.overlay_captured else []
+            ignore = [(s[0], s[1] - rx1, s[2] - ry1, s[3] - rx1, s[4] - ry1, *s[5:]) for s in recent]
+            watcher.show_still = self.show_still
+            step = watcher.step(roi, now, ignore)
+            t_step = time.perf_counter()
+
+            if a.collect and step.detections is not None and now - last_collect >= a.collect_every:
+                if self.overlay_captured and recent and not warned_collect:
+                    print("! The overlay shows up in captured frames on this system. For clean training "
+                          "images, hide it while collecting (tray icon > Hide overlay).", flush=True)
+                    warned_collect = True
+                self._collect(*step.detections)
+                last_collect = now
+
+            n_moving = sum(1 for _, _, st in step.people if st == "moving")
+            n_still = len(step.people) - n_moving
+            if step.new_moving and now - last_event >= a.cooldown:
+                last_event, alert_until = now, now + ALERT_SECONDS
+                msg = f"[{datetime.now():%H:%M:%S}] Person moving" + (f" ({n_moving})" if n_moving > 1 else "")
+                if a.save_dir:
+                    msg += f" - saved {self._snapshot(roi, step).name}"
+                print(msg, flush=True)
+                self.alert.emit(msg)
+
+            # Build what the overlay should draw, in monitor pixels.
+            r = Result(fw, fh, region, show_region=not full, alert=now < alert_until, marker=self.marker_on)
+            u = r.u
+            for box, conf, state in step.people:
+                if state == "still" and not self.show_still:
                     continue
-                paused_shown = False
+                b = (box[0] + rx1, box[1] + ry1, box[2] + rx1, box[3] + ry1)
+                text = f"person {conf:.0%}" + ("" if state == "moving" else " · still")
+                r.boxes.append(Box(*b, state, text, place_label(text, b, fw, u)))
+            if self.show_motion:
+                for m in step.motion:
+                    if any(intersection(m, box) / max(1, area(m)) >= 0.7 for box, _, _ in step.people):
+                        continue                  # already explained by a person box
+                    r.boxes.append(Box(m[0] + rx1, m[1] + ry1, m[2] + rx1, m[3] + ry1, "motion"))
 
-                frame = grab(sct, mon)
-                t_cap = time.perf_counter()
-                if frame.shape[:2] != (fh, fw):        # resolution changed
-                    fh, fw = frame.shape[:2]
-                    self._size = (fw, fh)
-                    region = self._region(fw, fh)
-                    full = region == (0, 0, fw, fh)
-                    watcher.reset()
-                rx1, ry1, rx2, ry2 = region
-                roi = frame[ry1:ry2, rx1:rx2]
-                now = time.monotonic()
+            t1 = time.perf_counter()
+            fps = 1.0 / max(1e-3, t1 - t_prev) if fps == 0 else 0.85 * fps + 0.15 / max(1e-3, t1 - t_prev)
+            t_prev = t1
+            black = black_since is not None and time.monotonic() - black_since > 3
+            parts = ["GAME" if a.game else None,
+                     "screen capture is black: set the game to borderless or windowed" if black else None,
+                     step.status or None,
+                     "MOTION" if step.motion and not a.game else ("quiet" if not a.game else None),
+                     f"moving people: {n_moving}"]
+            if self.show_still:
+                parts.append(f"still: {n_still}")
+            if t1 - hud_at >= 0.5:               # the fps figure changes twice a second, not every frame
+                hud_fps, hud_at = fps, t1
+            parts += [f"{hud_fps:.0f} fps", detector.name]
+            dot = (STYLE["moving"]["rgba"] if n_moving else
+                   STYLE["motion"]["rgba"] if step.motion and not a.game else (90, 200, 90, 255))
+            self._hud(r, "   ·   ".join(p for p in parts if p), dot)
 
-                # Ignore whatever the overlay drew recently (if it shows up in the capture at all).
-                recent = [s for i, (t, shapes) in enumerate(drawn)
-                          if now - t < 0.7 or i >= len(drawn) - 3 for s in shapes] if self.overlay_captured else []
-                ignore = [(s[0], s[1] - rx1, s[2] - ry1, s[3] - rx1, s[4] - ry1, *s[5:]) for s in recent]
-                watcher.show_still = self.show_still
-                step = watcher.step(roi, now, ignore)
-                t_step = time.perf_counter()
-
-                if a.collect and step.detections is not None and now - last_collect >= a.collect_every:
-                    if self.overlay_captured and recent and not warned_collect:
-                        print("! The overlay shows up in captured frames on this system. For clean training "
-                              "images, hide it while collecting (tray icon > Hide overlay).", flush=True)
-                        warned_collect = True
-                    self._collect(*step.detections)
-                    last_collect = now
-
-                n_moving = sum(1 for _, _, st in step.people if st == "moving")
-                n_still = len(step.people) - n_moving
-                if step.new_moving and now - last_event >= a.cooldown:
-                    last_event, alert_until = now, now + ALERT_SECONDS
-                    msg = f"[{datetime.now():%H:%M:%S}] Person moving" + (f" ({n_moving})" if n_moving > 1 else "")
-                    if a.save_dir:
-                        msg += f" - saved {self._snapshot(roi, step).name}"
-                    print(msg, flush=True)
-                    self.alert.emit(msg)
-
-                # Build what the overlay should draw, in monitor pixels.
-                r = Result(fw, fh, region, show_region=not full, alert=now < alert_until, marker=self.marker_on)
-                u = r.u
-                for box, conf, state in step.people:
-                    if state == "still" and not self.show_still:
-                        continue
-                    b = (box[0] + rx1, box[1] + ry1, box[2] + rx1, box[3] + ry1)
-                    text = f"person {conf:.0%}" + ("" if state == "moving" else " · still")
-                    r.boxes.append(Box(*b, state, text, place_label(text, b, fw, u)))
-                if self.show_motion:
-                    for m in step.motion:
-                        if any(intersection(m, box) / max(1, area(m)) >= 0.7 for box, _, _ in step.people):
-                            continue                  # already explained by a person box
-                        r.boxes.append(Box(m[0] + rx1, m[1] + ry1, m[2] + rx1, m[3] + ry1, "motion"))
-
-                t1 = time.perf_counter()
-                fps = 1.0 / max(1e-3, t1 - t_prev) if fps == 0 else 0.85 * fps + 0.15 / max(1e-3, t1 - t_prev)
-                t_prev = t1
-                parts = ["GAME" if a.game else None, step.status or None,
-                         "MOTION" if step.motion and not a.game else ("quiet" if not a.game else None),
-                         f"moving people: {n_moving}"]
-                if self.show_still:
-                    parts.append(f"still: {n_still}")
-                if t1 - hud_at >= 0.5:               # the fps figure changes twice a second, not every frame
-                    hud_fps, hud_at = fps, t1
-                parts += [f"{hud_fps:.0f} fps", detector.name]
-                dot = (STYLE["moving"]["rgba"] if n_moving else
-                       STYLE["motion"]["rgba"] if step.motion and not a.game else (90, 200, 90, 255))
-                self._hud(r, "   ·   ".join(p for p in parts if p), dot)
-
-                self.result.emit(r)
-                if self.overlay_captured:
-                    drawn.append((now, r.shapes()))
-                for key, ms in (("capture", (t_cap - t0) * 1000), ("tracking", (t_step - t_cap) * 1000),
-                                ("frame", (time.perf_counter() - t0) * 1000)):
-                    self.timing[key] = ms if key not in self.timing else 0.85 * self.timing[key] + 0.15 * ms
-                self.timing["detector"] = watcher.finder.seconds * 1000
-                time.sleep(max(0.0, 1.0 / max(1.0, self.fps_cap) - (time.perf_counter() - t0)))
+            self.result.emit(r)
+            if self.overlay_captured:
+                drawn.append((now, r.shapes()))
+            for key, ms in (("capture", (t_cap - t0) * 1000), ("tracking", (t_step - t_cap) * 1000),
+                            ("frame", (time.perf_counter() - t0) * 1000)):
+                self.timing[key] = ms if key not in self.timing else 0.85 * self.timing[key] + 0.15 * ms
+            self.timing["detector"] = watcher.finder.seconds * 1000
+            time.sleep(max(0.0, 1.0 / max(1.0, self.fps_cap) - (time.perf_counter() - t0)))
 
 
 # --------------------------------------------------------------------------
@@ -1981,6 +2079,8 @@ class Running:
                       f"To reuse it next time: --region {x1},{y1},{x2 - x1},{y2 - y1}", flush=True)
 
         self.overlay = Overlay(screen)
+        self.screen = screen
+        screen.geometryChanged.connect(self._screen_changed)
         self.overlay.show_boxes = not args.no_boxes
         if not self.overlay.set_marker(args.marker):
             print(f"! Couldn't read the marker image {args.marker} - using the built-in arrow.", flush=True)
@@ -2004,7 +2104,17 @@ class Running:
         self.worker.alert.connect(on_alert)
         self.thread.start()
 
+    def _screen_changed(self, geometry):
+        # A game (or Windows) changed the resolution: resize the overlay, and
+        # have the worker read the monitor's new size.
+        self.overlay.setGeometry(geometry)
+        self.worker.screen_changed = True
+
     def stop(self):
+        try:
+            self.screen.geometryChanged.disconnect(self._screen_changed)
+        except (RuntimeError, TypeError):
+            pass
         self.worker.stop()
         self.thread.quit()
         self.thread.wait(5000)
