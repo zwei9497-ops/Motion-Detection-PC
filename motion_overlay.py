@@ -138,18 +138,28 @@ def iou(a, b):
     return i / u if u else 0.0
 
 
-def nms(dets, iou_thr=0.5, contain_thr=0.85):
-    """Drop duplicate boxes, keeping the most confident one."""
+def nms(dets, iou_thr=0.5, contain_thr=0.85, prefer_whole=False):
+    """Drop duplicate boxes, keeping the most confident one. With prefer_whole,
+    a box that sits inside a bigger one gives way to the bigger one (a head or
+    torso found on its own is part of the person, not another person)."""
     keep = []
     for d in sorted(dets, key=lambda d: d[4], reverse=True):
         dup = False
-        for k in keep:
+        for j, k in enumerate(keep):
             small = min(area(d), area(k)) or 1
-            if iou(d, k) >= iou_thr or intersection(d, k) / small >= contain_thr:
+            if iou(d, k) >= iou_thr:
+                dup = True
+                break
+            if intersection(d, k) / small >= contain_thr:
+                if prefer_whole and area(d) > 1.3 * area(k) and d[4] >= 0.6 * k[4]:
+                    keep[j] = d
                 dup = True
                 break
         if not dup:
             keep.append(d)
+    if prefer_whole:        # a swap can leave a piece inside the new, bigger box
+        keep = [d for d in keep if not any(k is not d and area(k) > area(d) and
+                                           intersection(d, k) / (area(d) or 1) >= contain_thr for k in keep)]
     return keep
 
 
@@ -615,11 +625,28 @@ def find_people(detector, roi, motion, crops=True, tiles=()):
         batches = detector.detect_many(images)
     else:
         batches = [detector.detect(im) for im in images]
-    dets = [(d[0] + x0, d[1] + y0, d[2] + x0, d[3] + y0, d[4])
-            for (x0, y0), found in zip(offsets, batches) for d in found]
+    dets = []
+    for k, (im, (x0, y0), found) in enumerate(zip(images, offsets, batches)):
+        for d in found:
+            if k and piece_of_someone(d, im.shape[1], im.shape[0], x0, y0, w, h):
+                continue
+            dets.append((d[0] + x0, d[1] + y0, d[2] + x0, d[3] + y0, d[4]))
     dets = [d for d in dets if d[2] - d[0] >= 6 and d[3] - d[1] >= 6]
     return [(int(d[0]), int(d[1]), int(math.ceil(d[2])), int(math.ceil(d[3])), float(d[4]))
-            for d in nms(dets)]
+            for d in nms(dets, prefer_whole=True)]
+
+
+def piece_of_someone(d, iw, ih, x0, y0, w, h):
+    """A box from a close-up (tile or motion crop) that is probably only part of
+    a big person: cut off by the close-up's edge (where the picture goes on) and
+    not small, or nearly as big as the close-up. Someone that big is the
+    whole-picture pass's job; the close-up only shows part of them. (A small
+    person clipped by the edge is kept: they are still a person.)"""
+    mx, my = 0.02 * iw, 0.02 * ih
+    cut = ((d[0] <= mx and x0 > 0) or (d[1] <= my and y0 > 0) or
+           (d[2] >= iw - mx and x0 + iw < w) or (d[3] >= ih - my and y0 + ih < h))
+    big = d[3] - d[1] > 0.3 * ih or d[2] - d[0] > 0.3 * iw
+    return (cut and big) or d[3] - d[1] > 0.6 * ih or d[2] - d[0] > 0.8 * iw
 
 
 class TileSweep:
@@ -857,6 +884,16 @@ def covered_by(tiles, frame_h):
         cx, cy = (b[0] + b[2]) / 2, (b[1] + b[3]) / 2
         return any(x1 <= cx < x2 and y1 <= cy < y2 for x1, y1, x2, y2 in tiles)
     return check
+
+
+def on_screen(b, w, h):
+    """Share of the box inside the picture."""
+    return intersection(b, (0, 0, w, h)) / max(1.0, area(b))
+
+
+def similar_size(a, b):
+    r = (a[3] - a[1]) / max(1.0, b[3] - b[1])
+    return 0.67 < r < 1.5
 
 
 def same_person(a, b):
@@ -1222,6 +1259,7 @@ class Track:
         self.missed = 0                        # person checks in a row that didn't find it
         self.vis = self.box                    # where the person actually is now (BoxFollower)
         self.lost = 0                          # frames in a row the follower couldn't follow it
+        self.hits = 0                          # later checks that found it again (a marker needs one)
         self.cam_sum = self.scr_sum = 0.0      # for spotting things that move with the camera
         self.moving = self.locked = self.announced = False
         self.moving_until = -1e9
@@ -1270,6 +1308,21 @@ class GameWatcher:
         moved = [self.follower.carry(d, gray0, s0) for d in dets]
         self._match([d for d in moved if self.camera.hud_share(d) < 0.5], now, covered_by(tiles, fh))
 
+    def _second_looks(self, w, h, most=2):
+        """Close-ups centred on people seen only once, so the next check confirms
+        them (or doesn't) without waiting for 'Find small people' to come round."""
+        out = []
+        for t in sorted((t for t in self.tracks if not t.hits and not t.moving), key=lambda t: -t.conf)[:most]:
+            x1, y1, x2, y2 = t.vis
+            side = int(min(w, h, max(320, 3 * max(x2 - x1, y2 - y1))))
+            if side >= 0.8 * min(w, h):
+                continue                    # big enough for the whole-picture pass
+            cx, cy = (x1 + x2) / 2, (y1 + y2) / 2
+            x0 = int(max(0, min(w - side, cx - side / 2)))
+            y0 = int(max(0, min(h - side, cy - side / 2)))
+            out.append((x0, y0, x0 + side, y0 + side))
+        return out
+
     def reset(self):
         self.gen = getattr(self, "gen", 0) + 1
         self.camera.reset()
@@ -1310,7 +1363,7 @@ class GameWatcher:
         self._take(out, now)
         if now - self.last_det >= a.detect_every and not self.finder.busy():
             h, w = roi.shape[:2]
-            tiles = self.tiles.next(w, h)
+            tiles = self.tiles.next(w, h) + self._second_looks(w, h)
             self.finder.submit(roi, motion, a.crops, tiles, (now, self.follower.cur, self.follower.s, self.gen,
                                                              tiles, h))
             self.last_det = now
@@ -1319,11 +1372,15 @@ class GameWatcher:
         # Keep people up to --keep seconds after the detector last saw them, as long
         # as the follower still has them; without the follower, only briefly.
         keep = self._keep()
-        self.tracks = [t for t in self.tracks if now - t.seen <= keep and t.missed < 4]
+        fh, fw = roi.shape[:2]
+        self.tracks = [t for t in self.tracks if now - t.seen <= keep and t.missed < 4
+                       and on_screen(t.vis, fw, fh) > 0.4]            # walked out of the picture
         for t in self.tracks:
             if t.locked or t.missed >= 2:
                 continue                               # your own character / HUD portrait, or not seen lately
             moving = t.moving or now < t.moving_until
+            if not (t.hits or moving):
+                continue                               # seen once: wait for a second look before marking it
             out.people.append((tuple(int(round(v)) for v in t.vis), t.conf,
                                "moving" if moving else "still"))
             if moving and not t.announced:
@@ -1352,12 +1409,20 @@ class GameWatcher:
                 used_t.add(ti)
                 used_d.add(di)
                 self.tracks[ti].missed = 0
+                self.tracks[ti].hits += 1
                 self._update(self.tracks[ti], dets[di], now)
                 self.tracks[ti].vis, self.tracks[ti].lost = tuple(float(v) for v in dets[di][:4]), 0
         for ti, t in enumerate(self.tracks):
             if ti not in used_t and covered(t.vis):
                 t.missed += 1                     # the detector looked here and didn't see them
-        self.tracks += [Track(d, now) for di, d in enumerate(dets) if di not in used_d]
+        for di, d in enumerate(dets):
+            if di in used_d:
+                continue
+            t = Track(d, now)
+            # A new box for someone already confirmed (size jump, re-found) needs no second look.
+            if any(o.hits and same_person(t.box, o.vis) and similar_size(t.box, o.vis) for o in self.tracks):
+                t.hits = 1
+            self.tracks.append(t)
         # A box that drifted onto someone already found again is a leftover: drop it.
         fresh = [t for t in self.tracks if t.missed == 0]
         self.tracks = [t for t in self.tracks

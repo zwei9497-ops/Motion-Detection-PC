@@ -74,6 +74,8 @@ In normal mode, turning the camera in a game counts as motion everywhere, and NP
 - Partly hidden NPCs can do the same, now and then.
 - If a flick is too fast to follow, tracking restarts, and for about half a second nobody is flagged.
 - Someone you're following with the camera isn't flagged while you follow them, because they move with your view.
+- A still person gets a marker once a second check finds them again (usually within half a second), so one-off mistakes never show. Moving people are marked straight away.
+- Characters the detector keeps mistaking for people (a dog in a vest, a statue) are best fixed by training it on your game (below): leave them unboxed.
 - If NPCs are flagged while barely moving, raise `--move-speed` to 0.6. If walkers are missed, lower it to 0.3.
 
 ## Train it on your game
