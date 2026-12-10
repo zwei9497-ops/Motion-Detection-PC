@@ -78,24 +78,21 @@ In normal mode, turning the camera in a game counts as motion everywhere, and NP
 
 ## Train it on your game
 
-The built-in AI (YOLO) learned from real photos. It works on realistic games but can miss stylized characters, or box statues and posters. Training it on screenshots from your game is the biggest accuracy gain.
+The built-in detector (YOLO) learned from real photos. It works on realistic games but can miss stylized characters, or box statues and posters. Training it on frames from your game is the biggest accuracy gain. Everything except the training itself happens in the app.
 
-1. **Collect frames while you play:**
-   ```
-   python motion_overlay.py --game --collect mygame
-   ```
-   This saves a frame every 2 seconds (`--collect-every`) to `mygame/images`, with the AI's boxes as starting labels in `mygame/labels` (YOLO format), plus a `mygame/data.yaml`. Play for 10–20 minutes in varied places. On Windows the overlay isn't in the saved frames. On Mac or Linux, hide it from the tray menu while collecting.
-2. **Fix the labels.** Open the folder in a labelling tool that reads YOLO format, such as CVAT or Label Studio. Fix wrong boxes, add missed characters, and delete boxes on things that aren't people. A few hundred checked frames is a good start.
-3. **Train** (a GPU makes this minutes instead of hours):
-   ```
-   yolo detect train data=mygame/data.yaml model=yolo11n.pt epochs=50 imgsz=640
-   ```
-4. **Use your model:**
-   ```
-   python motion_overlay.py --game --model runs/detect/train/weights/best.pt
-   ```
+1. **Save frames while you play.** Under **Train on your game**, tick *Save training frames while running*, press Start and play for 10–20 minutes in different places. It saves a frame every 2 seconds (about 12 MB a minute) to `Documents\MotionOverlay training`, with the detector's boxes as a first guess. Minimize the Motion Overlay window while you play so it isn't in the frames. (On Windows the overlay itself never is.)
+2. **Fix the boxes.** Press **Check the boxes…**. Every person should have one snug box, and nothing else should have one:
+   - click a box and press Delete to remove it;
+   - drag on the picture to add a box;
+   - drag a box, or its corners, to fix it;
+   - **Remove frame** for menus and loading screens;
+   - **Next** (→) marks a frame as checked.
+   A few hundred checked frames is a good start. Only checked frames are used.
+3. **Make the zip.** Press **Make training zip…**. It packs the checked frames into one file.
+4. **Train it online.** [Open the training notebook in Google Colab](https://colab.research.google.com/github/zwei9497-ops/Motion-Detection-PC/blob/main/training/train_in_colab.ipynb) (needs a Google account). Choose **Runtime → Change runtime type → T4 GPU**, then **Runtime → Run all**, and upload the zip when asked. It takes about 10–30 minutes. Then it shows how your model compares with the built-in one, and downloads your model as a `.onnx` file.
+5. **Use it.** Under **Train on your game**, press **Choose model…** and pick the `.onnx` file. **Built-in** switches back.
 
-`data.yaml` uses the same images for training and checking, which is fine for a first model. For a fairer score, move about 1 in 5 images (with their label files) into `images_val` / `labels_val` folders and set `val: images_val`.
+From Python, the same steps are `--collect FOLDER` to save frames, the notebook (or `yolo detect train`), and `--model your_model.onnx` (or a `.pt` file if ultralytics is installed).
 
 ## Useful options
 
@@ -115,7 +112,7 @@ The built-in AI (YOLO) learned from real photos. It works on realistic games but
 | `--min-area 0.0005` | Ignore motion smaller than this share of the area |
 | `--conf 0.4` | Minimum person confidence |
 | `--device 0` | Run YOLO on an NVIDIA GPU (`mps` on Apple Silicon) |
-| `--model yolo11s.pt` | A bigger, more accurate (slower) YOLO model |
+| `--model my_game.onnx` | Use a model you trained (see above); with ultralytics installed, `yolo11s.pt` is a bigger, more accurate (slower) one |
 | `--no-crops` | Faster, but misses people who are small on screen |
 | `--marker [IMAGE]` | Draw a marker above each person's head: your picture, or the built-in arrow |
 | `--no-boxes` | Don't draw boxes around people (with `--marker`, shows just the markers) |

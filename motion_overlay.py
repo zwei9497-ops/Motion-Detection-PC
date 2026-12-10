@@ -39,6 +39,7 @@ import sys
 import threading
 import time
 import traceback
+import zipfile
 from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -54,12 +55,14 @@ for _var in ("QT_QPA_PLATFORM_PLUGIN_PATH", "QT_QPA_FONTDIR"):
         os.environ.pop(_var, None)
 
 import mss  # noqa: E402
-from PySide6.QtCore import QEventLoop, QObject, QRect, QRectF, QSettings, QThread, QTimer, Qt, Signal, Slot  # noqa: E402
-from PySide6.QtGui import QAction, QColor, QFont, QGuiApplication, QIcon, QImage, QPainter, QPen, QPixmap  # noqa: E402
+from PySide6.QtCore import (QEventLoop, QObject, QPointF, QRect, QRectF, QSettings, QThread, QTimer, Qt,  # noqa: E402
+                            QUrl, Signal, Slot)
+from PySide6.QtGui import (QAction, QColor, QDesktopServices, QFont, QGuiApplication, QIcon, QImage,  # noqa: E402
+                           QKeySequence, QPainter, QPen, QPixmap, QShortcut)
 from PySide6.QtNetwork import QLocalServer, QLocalSocket  # noqa: E402
 from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QComboBox, QFileDialog,  # noqa: E402
                                QGroupBox, QHBoxLayout, QLabel, QMenu, QMessageBox, QPushButton, QRadioButton,
-                               QSystemTrayIcon, QVBoxLayout, QWidget)
+                               QSizePolicy, QSystemTrayIcon, QVBoxLayout, QWidget)
 
 
 # --------------------------------------------------------------------------
@@ -377,12 +380,28 @@ def yolo_input(frame, S=640):
     return cv2.dnn.blobFromImage(canvas, 1 / 255.0, (S, S), swapRB=True), (s, px, py)
 
 
-def yolo_people(out, conf, geom):
-    """People (class 0) from YOLO's 84 x N output, back in frame pixels."""
+def yolo_output_ok(out):
+    """True for the outputs yolo_people reads: YOLO's usual (4 + classes) x N
+    table, or an already-decoded list of x1, y1, x2, y2, score, class rows."""
+    return out.ndim == 2 and ((5 <= out.shape[0] < out.shape[1]) or decoded_rows(out))
+
+
+def decoded_rows(out):
+    return out.shape[1] in (6, 7) and out.shape[0] > out.shape[1]
+
+
+def yolo_people(out, conf, geom, cls=0):
+    """People (class `cls`, 0 in COCO and in models trained here) from YOLO's
+    output, back in frame pixels."""
     s, px, py = geom
-    keep = np.where(out[4] >= conf)[0]
+    if decoded_rows(out):           # exported with NMS built in
+        rows = out[(out[:, 4] >= conf) & (np.round(out[:, 5]) == cls)]
+        return nms([((r[0] - px) / s, (r[1] - py) / s, (r[2] - px) / s, (r[3] - py) / s, float(r[4]))
+                    for r in rows], 0.5, 0.9)
+    score = out[4 + cls]
+    keep = np.where(score >= conf)[0]
     dets = [((out[0, i] - out[2, i] / 2 - px) / s, (out[1, i] - out[3, i] / 2 - py) / s,
-             (out[0, i] + out[2, i] / 2 - px) / s, (out[1, i] + out[3, i] / 2 - py) / s, float(out[4, i]))
+             (out[0, i] + out[2, i] / 2 - px) / s, (out[1, i] + out[3, i] / 2 - py) / s, float(score[i]))
             for i in keep]
     return nms(dets, 0.5, 0.9)
 
@@ -391,9 +410,9 @@ class OrtPersonDetector:
     """YOLO through ONNX Runtime. On Windows with the DirectML build it runs on
     any graphics card (NVIDIA, AMD or Intel); otherwise on the CPU."""
 
-    def __init__(self, path, conf=0.4, gpu=True):
+    def __init__(self, path, conf=0.4, gpu=True, person_class=0):
         import onnxruntime as ort
-        self.conf = conf
+        self.conf, self.cls = conf, person_class
         available = ort.get_available_providers()
         tries = []
         if gpu and "DmlExecutionProvider" in available:
@@ -411,33 +430,73 @@ class OrtPersonDetector:
                     opts.enable_mem_pattern = False
                     opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
                 self.sess = ort.InferenceSession(str(path), sess_options=opts, providers=providers)
-                self.input = self.sess.get_inputs()[0].name
-                self.sess.run(None, {self.input: np.zeros((1, 3, 640, 640), np.float32)})   # warm up / check
-                gpu_used = self.sess.get_providers()[0] != "CPUExecutionProvider"
-                self.name = f"YOLO yolo11n ({'graphics card' if gpu_used else 'CPU'})"
-                return
+                inp = self.sess.get_inputs()[0]
+                self.input, self.size = inp.name, fixed_size(inp.shape)
+                out = self.sess.run(None, {self.input: np.zeros((1, 3, self.size, self.size), np.float32)})[0]
             except Exception as e:      # driver problems etc.: try the next option
                 last = e
                 print(f"! {label} detector didn't start ({e}); trying the next option.", flush=True)
+                continue
+            if not yolo_output_ok(out[0]):
+                raise ValueError(f"{Path(path).name} isn't a YOLO detection model (its output is {out.shape})")
+            gpu_used = self.sess.get_providers()[0] != "CPUExecutionProvider"
+            self.name = f"YOLO {Path(path).stem} ({'graphics card' if gpu_used else 'CPU'})"
+            return
         raise RuntimeError(f"ONNX Runtime couldn't start: {last}")
 
     def detect(self, frame):
-        blob, geom = yolo_input(frame)
-        return yolo_people(self.sess.run(None, {self.input: blob})[0][0], self.conf, geom)
+        blob, geom = yolo_input(frame, self.size)
+        return yolo_people(self.sess.run(None, {self.input: blob})[0][0], self.conf, geom, self.cls)
+
+
+def fixed_size(shape, default=640):
+    """The square input size of an ONNX model (640 unless the file says otherwise)."""
+    try:
+        n = shape[2]
+        return int(n) if isinstance(n, int) and n > 0 else default
+    except (IndexError, TypeError):
+        return default
+
+
+def onnx_input_size(path):
+    try:
+        import onnxruntime as ort
+        return fixed_size(ort.InferenceSession(str(path), providers=["CPUExecutionProvider"]).get_inputs()[0].shape)
+    except Exception:
+        return 640
 
 
 class OnnxPersonDetector:
     """The same YOLO model run by OpenCV's own DNN module (CPU)."""
 
-    def __init__(self, path, conf=0.4):
+    def __init__(self, path, conf=0.4, size=640, person_class=0):
         self.net = cv2.dnn.readNetFromONNX(str(path))
-        self.conf = conf
-        self.name = "YOLO yolo11n (OpenCV)"
+        self.conf, self.size, self.cls = conf, size, person_class
+        self.net.setInput(np.zeros((1, 3, size, size), np.float32))
+        out = self.net.forward()
+        if not yolo_output_ok(out[0]):
+            raise ValueError(f"{Path(path).name} isn't a YOLO detection model (its output is {out.shape})")
+        self.name = f"YOLO {Path(path).stem} (OpenCV)"
 
     def detect(self, frame):
-        blob, geom = yolo_input(frame)
+        blob, geom = yolo_input(frame, self.size)
         self.net.setInput(blob)
-        return yolo_people(self.net.forward()[0], self.conf, geom)
+        return yolo_people(self.net.forward()[0], self.conf, geom, self.cls)
+
+
+def onnx_detector(model, args, det="auto"):
+    """A YOLO .onnx on ONNX Runtime (graphics card if possible), else OpenCV."""
+    if det != "opencv":
+        try:
+            return OrtPersonDetector(model, args.conf, gpu=(args.device or "").lower() != "cpu",
+                                     person_class=args.person_class)
+        except ImportError:
+            pass
+        except ValueError:
+            raise
+        except Exception as e:
+            print(f"! {e} - using OpenCV instead.", flush=True)
+    return OnnxPersonDetector(model, args.conf, onnx_input_size(model), args.person_class)
 
 
 def build_detector(args):
@@ -446,7 +505,17 @@ def build_detector(args):
         return load_custom_detector(args.detector)
     if det == "hog":
         return HogPersonDetector(args.conf)
-    if det in ("yolo", "auto"):
+    # A model you trained (see "Train it on your game" in the README), as .onnx
+    custom = Path(str(args.model)).expanduser() if str(args.model).lower().endswith(".onnx") else None
+    if custom is not None:
+        if not custom.exists():
+            print(f"! Couldn't find your model {custom} - using the built-in one.", flush=True)
+        else:
+            try:
+                return onnx_detector(custom, args, det)
+            except Exception as e:
+                print(f"! Your model {custom.name} couldn't be used ({e}) - using the built-in one.", flush=True)
+    if det in ("yolo", "auto") and custom is None:
         try:
             return YoloPersonDetector(args.model, args.conf, args.imgsz, args.device, args.person_class)
         except ImportError:
@@ -454,14 +523,7 @@ def build_detector(args):
                 print("! ultralytics is not installed - using the ONNX version of YOLO instead.", flush=True)
     model = resource("models", "yolo11n.onnx")
     if model.exists():
-        if det != "opencv":
-            try:
-                return OrtPersonDetector(model, args.conf, gpu=(args.device or "").lower() != "cpu")
-            except ImportError:
-                pass
-            except Exception as e:
-                print(f"! {e} - using OpenCV instead.", flush=True)
-        return OnnxPersonDetector(model, args.conf)
+        return onnx_detector(model, args, det)
     print("! No YOLO available, so using OpenCV's HOG detector (less accurate).\n"
           "  For YOLO:  pip install ultralytics", flush=True)
     return HogPersonDetector(args.conf)
@@ -1410,6 +1472,7 @@ class Worker(QObject):
         self.timing = {}                    # ms per frame: capture, tracking, frame (for the status line)
         self.detector_name = ""
         self.screen_changed = False         # set by the window side when the monitor's size changes
+        self.collected = 0                  # training frames saved this run
         self.capture_lost = False
 
     def stop(self):
@@ -1484,6 +1547,7 @@ class Worker(QObject):
         if not ok:
             return
         buf.tofile(str(root / "images" / f"{stem}.jpg"))
+        self.collected += 1
         h, w = roi.shape[:2]
         lines = [f"0 {(d[0] + d[2]) / 2 / w:.6f} {(d[1] + d[3]) / 2 / h:.6f} {(d[2] - d[0]) / w:.6f} {(d[3] - d[1]) / h:.6f}"
                  for d in dets]
@@ -1614,7 +1678,7 @@ class Worker(QObject):
             if a.collect and step.detections is not None and now - last_collect >= a.collect_every:
                 if self.overlay_captured and recent and not warned_collect:
                     print("! The overlay shows up in captured frames on this system. For clean training "
-                          "images, hide it while collecting (tray icon > Hide overlay).", flush=True)
+                          "images, turn Boxes and Marker off while collecting.", flush=True)
                     warned_collect = True
                 self._collect(*step.detections)
                 last_collect = now
@@ -2003,6 +2067,36 @@ class SettingsForm(QWidget):
         lay.addWidget(self._group("Options", [self.fps, self.small, self.still, self.motion, self.beep,
                                               self.notify, self.snap]))
 
+        # -- Train on your game: your own model, and frames to train it on ------
+        self.model_path = str(self.store.value("model_path", "") or "")
+        if self.model_path and not Path(self.model_path).exists():
+            self.model_path = ""
+        self.model_name = QLabel()
+        choose_model = QPushButton("Choose model…")
+        builtin_model = QPushButton("Built-in")
+        choose_model.clicked.connect(self._choose_model)
+        builtin_model.clicked.connect(lambda: self._set_model_path(""))
+        self._set_model_path(self.model_path)
+        model_row = self._row([self.model_name, choose_model, builtin_model], indent=0)
+
+        self.collect = QCheckBox("Save training frames while running (one every 2 seconds)")
+        self.collect.setChecked(self._b("collect", False))
+        self.collect_dir = str(self.store.value("collect_dir", "") or "") or str(training_dir())
+        self.collect_name = QLabel()
+        self.collect_name.setStyleSheet("color: gray")
+        self.collect_name.setMinimumWidth(1)       # a long path is clipped rather than widening the window
+        self.collect_name.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        choose_dir = QPushButton("Folder…")
+        choose_dir.clicked.connect(self._choose_collect_dir)
+        fix = QPushButton("Check the boxes…")
+        fix.clicked.connect(self._open_fixer)
+        self._set_collect_dir(self.collect_dir)
+        dir_row = self._row([self.collect_name, choose_dir, fix])
+        how = QLabel(f'<a href="{TRAINING_HELP_URL}">How training works</a>')
+        how.setOpenExternalLinks(True)
+        lay.addWidget(self._group("Train on your game", [model_row, self.collect, dir_row, how]))
+        self._fixer = None
+
         lay.setContentsMargins(0, 0, 0, 0)
 
     def _choose_marker(self):
@@ -2021,6 +2115,49 @@ class SettingsForm(QWidget):
 
     def _b(self, key, default):
         return str(self.store.value(key, default)).lower() in ("true", "1")
+
+    @staticmethod
+    def _row(widgets, indent=22):
+        w = QWidget()
+        row = QHBoxLayout(w)
+        row.setContentsMargins(indent, 0, 0, 0)
+        row.addWidget(widgets[0], 1)
+        for x in widgets[1:]:
+            row.addWidget(x)
+        return w
+
+    def _choose_model(self):
+        frozen = getattr(sys, "frozen", False)      # the .exe reads .onnx models only
+        path, _ = QFileDialog.getOpenFileName(self, "Choose a trained model", str(training_dir()),
+                                              "YOLO model (*.onnx)" if frozen else "YOLO model (*.onnx *.pt)")
+        if path:
+            self._set_model_path(path)
+
+    def _set_model_path(self, path):
+        self.model_path = path
+        self.model_name.setText(f"Person detector: <b>{Path(path).name}</b>" if path
+                                else "Person detector: built-in")
+
+    def _choose_collect_dir(self):
+        path = QFileDialog.getExistingDirectory(self, "Save training frames in", self.collect_dir)
+        if path:
+            self._set_collect_dir(path)
+
+    def _set_collect_dir(self, path):
+        self.collect_dir = path
+        self.collect_name.setText(f"In: {path}")
+        self.collect_name.setToolTip(path)
+
+    def _open_fixer(self):
+        folder = Path(self.collect_dir)
+        if not any(frame_files(folder)):
+            QMessageBox.information(self, "Motion Overlay",
+                                    f"There are no training frames in {folder} yet.\n\nTick 'Save training "
+                                    "frames while running', press Start and play for 10-20 minutes in "
+                                    "different places. Then come back here.")
+            return
+        self._fixer = FrameFixer(folder)
+        self._fixer.show()
 
     @staticmethod
     def _group(title, widgets):
@@ -2047,12 +2184,377 @@ class SettingsForm(QWidget):
         args.beep = self.beep.isChecked()
         args.notify = self.notify.isChecked()
         args.save_dir = str(snapshot_dir()) if self.snap.isChecked() else None
+        args.model = self.model_path or "yolo11n.pt"
+        args.collect = self.collect_dir if self.collect.isChecked() else None
+        self.store.setValue("model_path", self.model_path)
+        self.store.setValue("collect", self.collect.isChecked())
+        self.store.setValue("collect_dir", self.collect_dir)
         for key, val in (("monitor", args.monitor), ("game", args.game), ("pick", args.select_region),
                          ("small", args.small_people), ("still", args.show_still),
                          ("motion", not args.hide_motion), ("beep", args.beep),
                          ("notify", args.notify), ("snap", self.snap.isChecked())):
             self.store.setValue(key, val)
 
+
+
+# --------------------------------------------------------------------------
+# Checking training frames: fix the detector's boxes before training on them
+# --------------------------------------------------------------------------
+def frame_files(folder):
+    d = Path(folder) / "images"
+    if not d.is_dir():
+        return []
+    return sorted(p for p in d.iterdir() if p.suffix.lower() in (".jpg", ".jpeg", ".png"))
+
+
+def read_image(path):
+    """cv2.imread that copes with any characters in the path."""
+    try:
+        data = np.fromfile(str(path), np.uint8)
+    except OSError:
+        return None
+    return cv2.imdecode(data, cv2.IMREAD_COLOR) if data.size else None
+
+
+def read_labels(path, w, h):
+    """Person boxes (pixels) from a YOLO label file."""
+    boxes = []
+    try:
+        lines = Path(path).read_text().splitlines()
+    except OSError:
+        return boxes
+    for line in lines:
+        v = line.split()
+        if len(v) >= 5 and v[0] == "0":
+            cx, cy, bw, bh = (float(x) for x in v[1:5])
+            boxes.append([(cx - bw / 2) * w, (cy - bh / 2) * h, (cx + bw / 2) * w, (cy + bh / 2) * h])
+    return boxes
+
+
+def write_labels(path, boxes, w, h):
+    lines = []
+    for b in boxes:
+        x1, x2 = sorted((min(max(b[0], 0), w), min(max(b[2], 0), w)))
+        y1, y2 = sorted((min(max(b[1], 0), h), min(max(b[3], 0), h)))
+        if x2 - x1 >= 2 and y2 - y1 >= 2:
+            lines.append(f"0 {(x1 + x2) / 2 / w:.6f} {(y1 + y2) / 2 / h:.6f} {(x2 - x1) / w:.6f} {(y2 - y1) / h:.6f}")
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    Path(path).write_text("\n".join(lines) + ("\n" if lines else ""))
+
+
+class BoxCanvas(QWidget):
+    """A frame with its person boxes. Click a box to select it, drag it to move
+    it, drag a corner to resize it, drag on empty picture to add one."""
+    changed = Signal()
+    GRAB = 9            # how near (screen pixels) a corner must be to grab it
+
+    def __init__(self):
+        super().__init__()
+        self.img, self.boxes, self.sel, self.drag = None, [], None, None
+        self.setMinimumSize(640, 360)
+        self.setMouseTracking(True)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+
+    def set_frame(self, img, boxes):
+        self.img, self.boxes, self.sel, self.drag = img, boxes, None, None
+        self.update()
+
+    def _fit(self):
+        iw, ih = self.img.width(), self.img.height()
+        s = min(self.width() / iw, self.height() / ih)
+        return s, (self.width() - iw * s) / 2, (self.height() - ih * s) / 2
+
+    def _to_img(self, p):
+        s, ox, oy = self._fit()
+        return (min(max((p.x() - ox) / s, 0), self.img.width()), min(max((p.y() - oy) / s, 0), self.img.height()))
+
+    def _rect(self, b):
+        s, ox, oy = self._fit()
+        return QRectF(ox + b[0] * s, oy + b[1] * s, (b[2] - b[0]) * s, (b[3] - b[1]) * s)
+
+    def _hit(self, p):
+        if self.sel is not None:
+            r = self._rect(self.boxes[self.sel])
+            for k, c in enumerate((r.topLeft(), r.topRight(), r.bottomLeft(), r.bottomRight())):
+                if abs(c.x() - p.x()) <= self.GRAB and abs(c.y() - p.y()) <= self.GRAB:
+                    return "corner", self.sel, k
+        inside = [i for i, b in enumerate(self.boxes) if self._rect(b).contains(QPointF(p))]
+        if inside:
+            return "move", min(inside, key=lambda i: (self.boxes[i][2] - self.boxes[i][0]) *
+                               (self.boxes[i][3] - self.boxes[i][1])), None
+        return None
+
+    def paintEvent(self, e):
+        p = QPainter(self)
+        p.fillRect(self.rect(), QColor(24, 24, 28))
+        if self.img is None:
+            p.setPen(QColor(200, 200, 200))
+            p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "This frame couldn't be read.")
+            p.end()
+            return
+        s, ox, oy = self._fit()
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        p.drawImage(QRectF(ox, oy, self.img.width() * s, self.img.height() * s), self.img)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        for i, b in enumerate(self.boxes):
+            r = self._rect(b)
+            if i == self.sel:
+                p.setPen(QPen(QColor(255, 150, 0), 3))
+                p.drawRect(r)
+                p.setBrush(QColor(255, 150, 0))
+                for c in (r.topLeft(), r.topRight(), r.bottomLeft(), r.bottomRight()):
+                    p.drawRect(QRectF(c.x() - 4, c.y() - 4, 8, 8))
+                p.setBrush(Qt.BrushStyle.NoBrush)
+            else:
+                p.setPen(QPen(QColor(40, 230, 90), 2))
+                p.drawRect(r)
+        if self.drag and self.drag[0] == "new":
+            (x1, y1), (x2, y2) = self.drag[1], self.drag[2]
+            p.setPen(QPen(QColor(40, 230, 90), 2, Qt.PenStyle.DashLine))
+            p.drawRect(self._rect([min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2)]))
+        p.end()
+
+    def mousePressEvent(self, e):
+        if self.img is None or e.button() != Qt.MouseButton.LeftButton:
+            return
+        pos = e.position()
+        hit = self._hit(pos)
+        x, y = self._to_img(pos)
+        if hit and hit[0] == "corner":
+            self.drag = ("corner", hit[1], hit[2])
+        elif hit:
+            self.sel = hit[1]
+            self.drag = ("move", hit[1], (x, y, list(self.boxes[hit[1]])))
+        else:
+            self.sel = None
+            self.drag = ("new", (x, y), (x, y))
+        self.update()
+
+    def mouseMoveEvent(self, e):
+        if self.img is None:
+            return
+        pos = e.position()
+        if not self.drag:
+            hit = self._hit(pos)
+            self.setCursor(Qt.CursorShape.SizeFDiagCursor if hit and hit[0] == "corner" else
+                           Qt.CursorShape.SizeAllCursor if hit else Qt.CursorShape.CrossCursor)
+            return
+        x, y = self._to_img(pos)
+        kind = self.drag[0]
+        if kind == "new":
+            self.drag = ("new", self.drag[1], (x, y))
+        elif kind == "corner":
+            b, k = self.boxes[self.drag[1]], self.drag[2]
+            b[0 if k in (0, 2) else 2] = x
+            b[1 if k in (0, 1) else 3] = y
+        else:
+            i, (x0, y0, b0) = self.drag[1], self.drag[2]
+            w, h = self.img.width(), self.img.height()
+            dx = min(max(x - x0, -b0[0]), w - b0[2])
+            dy = min(max(y - y0, -b0[1]), h - b0[3])
+            self.boxes[i] = [b0[0] + dx, b0[1] + dy, b0[2] + dx, b0[3] + dy]
+        self.update()
+
+    def mouseReleaseEvent(self, e):
+        if not self.drag:
+            return
+        kind, changed = self.drag[0], False
+        if kind == "new":
+            (x1, y1), (x2, y2) = self.drag[1], self.drag[2]
+            s = self._fit()[0]
+            if abs(x2 - x1) * s >= 6 and abs(y2 - y1) * s >= 6:
+                self.boxes.append([min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2)])
+                self.sel, changed = len(self.boxes) - 1, True
+        elif kind == "corner":
+            b = self.boxes[self.drag[1]]
+            b[0], b[2] = sorted((b[0], b[2]))
+            b[1], b[3] = sorted((b[1], b[3]))
+            changed = True
+        else:
+            changed = self.boxes[self.drag[1]] != self.drag[2][2]
+        self.drag = None
+        self.update()
+        if changed:
+            self.changed.emit()
+
+    def delete_selected(self):
+        if self.sel is not None:
+            del self.boxes[self.sel]
+            self.sel = None
+            self.update()
+            self.changed.emit()
+
+
+class FrameFixer(QWidget):
+    """Go through saved training frames and fix the boxes, then pack the
+    checked ones into a zip for training."""
+
+    def __init__(self, folder):
+        super().__init__(None, Qt.WindowType.Window)
+        self.root = Path(folder)
+        self.setWindowTitle(f"Check training boxes - {self.root}")
+        self.resize(1200, 800)
+        self.images = frame_files(self.root)
+        self.checked_file = self.root / "checked.txt"
+        try:
+            self.checked = set(self.checked_file.read_text().split())
+        except OSError:
+            self.checked = set()
+
+        lay = QVBoxLayout(self)
+        self.info = QLabel()
+        lay.addWidget(self.info)
+        self.canvas = BoxCanvas()
+        self.canvas.changed.connect(self._save)
+        lay.addWidget(self.canvas, 1)
+        hint = QLabel("Every person should have one snug box; nothing else should. Click a box and press "
+                      "Delete to remove it. Drag on the picture to add one. Drag a box or its corners to fix "
+                      "it. Next (→) marks a frame as checked. Use 'Remove frame' for menus and loading screens.")
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color: gray")
+        lay.addWidget(hint)
+        row = QHBoxLayout()
+        self.back_btn = QPushButton("◀ Back")
+        self.next_btn = QPushButton("Next ▶")
+        del_box = QPushButton("Delete box")
+        del_frame = QPushButton("Remove frame")
+        zip_btn = QPushButton("Make training zip…")
+        for w in (self.back_btn, self.next_btn, del_box, del_frame):
+            row.addWidget(w)
+        row.addStretch(1)
+        row.addWidget(zip_btn)
+        for b in (self.back_btn, self.next_btn, del_box, del_frame, zip_btn):
+            b.setFocusPolicy(Qt.FocusPolicy.NoFocus)    # keys always go to the frame, never re-press a button
+        lay.addLayout(row)
+        self.back_btn.clicked.connect(self.back)
+        self.next_btn.clicked.connect(self.next)
+        del_box.clicked.connect(self.canvas.delete_selected)
+        del_frame.clicked.connect(self.remove_frame)
+        zip_btn.clicked.connect(self.make_zip)
+        for keys, fn in (((Qt.Key.Key_Right, Qt.Key.Key_D, Qt.Key.Key_Space), self.next),
+                         ((Qt.Key.Key_Left, Qt.Key.Key_A), self.back),
+                         ((Qt.Key.Key_Delete, Qt.Key.Key_Backspace), self.canvas.delete_selected)):
+            for k in keys:
+                QShortcut(QKeySequence(k), self, fn)
+
+        # start at the first frame not checked yet
+        self.i = next((k for k, p in enumerate(self.images) if p.stem not in self.checked), 0)
+        self.size_wh = (1, 1)
+        self._load()
+
+    def _label_path(self, img_path):
+        return self.root / "labels" / f"{img_path.stem}.txt"
+
+    def _load(self):
+        if not self.images:
+            self.canvas.set_frame(None, [])
+            self.info.setText("No frames left in this folder.")
+            return
+        self.i = min(max(self.i, 0), len(self.images) - 1)
+        path = self.images[self.i]
+        bgr = read_image(path)
+        if bgr is None:
+            self.canvas.set_frame(None, [])
+        else:
+            h, w = bgr.shape[:2]
+            self.size_wh = (w, h)
+            rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+            img = QImage(rgb.data, w, h, 3 * w, QImage.Format.Format_RGB888).copy()
+            self.canvas.set_frame(img, read_labels(self._label_path(path), w, h))
+        self._update_info()
+        self.back_btn.setEnabled(self.i > 0)
+
+    def _update_info(self):
+        if not self.images:
+            return
+        path = self.images[self.i]
+        state = "checked" if path.stem in self.checked else "not checked yet"
+        self.info.setText(f"Frame {self.i + 1} of {len(self.images)} ({state})   ·   "
+                          f"{len(self.canvas.boxes)} people boxed   ·   "
+                          f"{sum(p.stem in self.checked for p in self.images)} frames checked")
+
+    def _save(self):
+        if self.images and self.canvas.img is not None:
+            write_labels(self._label_path(self.images[self.i]), self.canvas.boxes, *self.size_wh)
+        self._update_info()
+
+    def _mark_checked(self):
+        if self.images and self.canvas.img is not None:
+            self._save()
+            self.checked.add(self.images[self.i].stem)
+            try:
+                self.checked_file.write_text("\n".join(sorted(self.checked)) + "\n")
+            except OSError:
+                pass
+
+    def next(self):
+        if not self.images:
+            return
+        self._mark_checked()
+        if self.i >= len(self.images) - 1:
+            self._update_info()
+            QMessageBox.information(self, "Motion Overlay", "That was the last frame. When you're happy with "
+                                    "the boxes, press 'Make training zip…'.")
+            return
+        self.i += 1
+        self._load()
+
+    def back(self):
+        if self.i > 0:
+            self.i -= 1
+            self._load()
+
+    def remove_frame(self):
+        """Move the frame out of the way (into 'removed') rather than deleting it."""
+        if not self.images:
+            return
+        path = self.images.pop(self.i)
+        gone = self.root / "removed"
+        gone.mkdir(exist_ok=True)
+        for f in (path, self._label_path(path)):
+            if f.exists():
+                try:
+                    f.replace(gone / f.name)
+                except OSError:
+                    pass
+        self.checked.discard(path.stem)
+        self._load()
+
+    def make_zip(self):
+        frames = [p for p in self.images if p.stem in self.checked]
+        if not frames:
+            QMessageBox.information(self, "Motion Overlay", "No frames are checked yet. A frame counts as "
+                                    "checked once you press Next on it.")
+            return
+        default = self.root.parent / f"{self.root.name} training.zip"
+        path, _ = QFileDialog.getSaveFileName(self, "Save the training zip", str(default), "Zip file (*.zip)")
+        if not path:
+            return
+        try:
+            with zipfile.ZipFile(path, "w", zipfile.ZIP_STORED) as z:     # JPEGs don't compress further
+                z.writestr("data.yaml", "train: images\nval: images\nnames:\n  0: person\n")
+                for p in frames:
+                    z.write(p, f"images/{p.name}")
+                    lab = self._label_path(p)
+                    if lab.exists():
+                        z.write(lab, f"labels/{p.stem}.txt")
+                    else:
+                        z.writestr(f"labels/{p.stem}.txt", "")
+        except OSError as e:
+            QMessageBox.warning(self, "Motion Overlay", f"Couldn't write the zip: {e}")
+            return
+        few = (f"\n\nOnly {len(frames)} frames: it will train, but a few hundred checked frames work "
+               "much better.") if len(frames) < 150 else ""
+        box = QMessageBox(self)
+        box.setWindowTitle("Motion Overlay")
+        box.setText(f"Saved {len(frames)} checked frames to:\n{path}{few}\n\nNext: open the training page, "
+                    "upload this zip and run it. When it's done you download a model file; pick it with "
+                    "'Choose model…' under 'Train on your game'.")
+        open_btn = box.addButton("Open the training page", QMessageBox.ButtonRole.ActionRole)
+        box.addButton(QMessageBox.StandardButton.Close)
+        box.exec()
+        if box.clickedButton() is open_btn:
+            QDesktopServices.openUrl(QUrl(COLAB_URL))
 
 
 class Running:
@@ -2273,6 +2775,8 @@ class ControlWindow(QWidget):
         if t:
             detail = (f"\nPer frame: capture {t.get('capture', 0):.0f} ms · tracking {t.get('tracking', 0):.0f} ms · "
                       f"drawing {self.run.overlay.paint_ms:.0f} ms   |   detector {t.get('detector', 0):.0f} ms per check")
+        if self.args.collect:
+            detail += f"\nTraining frames saved this run: {self.run.worker.collected}"
         self.status.setText(("Paused - " if self.run.worker.paused else "Running - ") + text + detail)
 
     def closeEvent(self, e):
@@ -2308,6 +2812,16 @@ def listen_for_second_launch(window):
 
 def snapshot_dir():
     return Path.home() / "Pictures" / "MotionOverlay"
+
+
+def training_dir():
+    return Path.home() / "Documents" / "MotionOverlay training"
+
+
+REPO_URL = "https://github.com/zwei9497-ops/Motion-Detection-PC"
+TRAINING_HELP_URL = REPO_URL + "#train-it-on-your-game"
+COLAB_URL = ("https://colab.research.google.com/github/zwei9497-ops/Motion-Detection-PC/"
+             "blob/main/training/train_in_colab.ipynb")
 
 
 def app_dir():
